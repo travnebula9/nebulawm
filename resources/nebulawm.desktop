@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=NebulaWM
+Comment=Hybrid Infinite Canvas, Niri Scrolling, and Hyprland Monocle Wayland compositor with Noctalia shell
+Exec=nebulawm-session
+Type=Application
+DesktopNames=nebulawm

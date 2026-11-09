@@ -1,0 +1,35 @@
+#!/bin/sh
+# nebulawm-session — launched by display manager (e.g. SDDM/GDM) instead of bare nebulawm.
+# Re-execs through a login shell to pick up /etc/profile, ~/.profile and PAM
+# env vars, then runs nebulawm. When systemd user manager is available it starts
+# nebulawm as a user service for cgroup isolation and journald logging; otherwise
+# it falls back to running nebulawm directly.
+
+if [ -z "$_NEBULAWM_WRAPPER" ]; then
+    export _NEBULAWM_WRAPPER=1
+    exec "$SHELL" -l -c "$0 $@"
+fi
+
+has_systemd=0
+hash systemctl >/dev/null 2>&1 && has_systemd=1
+
+if [ "$has_systemd" -eq 1 ]; then
+    if systemctl --user -q is-active nebulawm.service; then
+        echo "A nebulawm session is already running." >&2
+        exit 1
+    fi
+
+    systemctl --user reset-failed
+
+    systemctl --user import-environment
+    hash dbus-update-activation-environment 2>/dev/null && \
+        dbus-update-activation-environment --all
+
+    systemctl --user --wait start nebulawm.service
+
+    systemctl --user start --job-mode=replace-irreversibly nebulawm-shutdown.target
+
+    systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP
+else
+    exec nebulawm --backend udev
+fi

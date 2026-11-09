@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=NebulaWM Settings
+Comment=Configure keybindings, layouts, animations, gestures, and appearance for NebulaWM
+Exec=nebulawm settings
+Icon=preferences-system
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;GTK;
+Keywords=nebulawm;wayland;compositor;keybindings;gestures;animations;layout;
