@@ -61,6 +61,7 @@ pub fn setup(state: &mut DriftWm) {
         .arg(&display_name)
         .envs(&state.config.child_env)
         .env_remove("DISPLAY")
+        .env_remove("NOTIFY_SOCKET")
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE")
         .stdin(Stdio::null())
@@ -108,8 +109,13 @@ fn probe_satellite(path: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env_remove("DISPLAY")
+        .env_remove("NOTIFY_SOCKET")
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE");
+    // SAFETY: `prepare_child` makes only async-signal-safe calls.
+    unsafe {
+        process.pre_exec(crate::state::prepare_child);
+    }
 
     let mut child = match process.spawn() {
         Ok(c) => c,
@@ -160,11 +166,16 @@ fn export_display(display_name: &str) {
     let cmd = "systemctl --user import-environment DISPLAY; \
                hash dbus-update-activation-environment 2>/dev/null && \
                dbus-update-activation-environment DISPLAY";
-    match Command::new("/bin/sh")
+    let mut process = Command::new("/bin/sh");
+    process
         .args(["-c", cmd])
         .env("DISPLAY", display_name)
-        .spawn()
-    {
+        .env_remove("NOTIFY_SOCKET");
+    // SAFETY: `prepare_child` makes only async-signal-safe calls.
+    unsafe {
+        process.pre_exec(crate::state::prepare_child);
+    }
+    match process.spawn() {
         Ok(mut child) => {
             // Deliberately synchronous, like the session import in `main`:
             // autostart, and whatever it starts through the user manager, must

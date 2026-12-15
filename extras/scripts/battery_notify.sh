@@ -4,22 +4,28 @@
 BATTERY_LOW=15
 BATTERY_CRITICAL=5
 COOLDOWN=300
-STATE_DIR="/tmp/driftwm-battery-notify"
-mkdir -p "$STATE_DIR"
+LAST_LOW=0
+LAST_CRITICAL=0
 
 check_cooldown() {
     local key="$1"
-    local now=$(date +%s)
-    local state_file="$STATE_DIR/$key"
-    if [ -f "$state_file" ]; then
-        local last=$(cat "$state_file")
-        [ $((now - last)) -lt $COOLDOWN ] && return 1
+    local now
+    now=$(date +%s)
+    local last=0
+    case "$key" in
+        low) last="$LAST_LOW" ;;
+        critical) last="$LAST_CRITICAL" ;;
+        *) return 1 ;;
+    esac
+    if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$COOLDOWN" ]; then
+        return 1
     fi
-    echo "$now" > "$state_file"
+    case "$key" in
+        low) LAST_LOW="$now" ;;
+        critical) LAST_CRITICAL="$now" ;;
+    esac
     return 0
 }
-
-trap 'rm -rf "$STATE_DIR"; exit 0' EXIT INT TERM
 
 while true; do
     bat=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -1)

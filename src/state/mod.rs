@@ -402,8 +402,11 @@ pub fn monotonic_now() -> std::time::Duration {
 /// is the only way config-defined env vars reach children.
 pub fn spawn_command(cmd: &str, env: &HashMap<String, String>) {
     use std::os::unix::process::CommandExt;
-    let mut child = std::process::Command::new("sh");
-    child.args(["-c", cmd]).envs(env);
+    let mut child = std::process::Command::new("/bin/sh");
+    child
+        .args(["-c", cmd])
+        .envs(env)
+        .env_remove("NOTIFY_SOCKET");
     // SAFETY: `prepare_child` makes only async-signal-safe calls.
     unsafe {
         child.pre_exec(prepare_child);
@@ -964,7 +967,8 @@ pub struct DriftWm {
     /// Horizontal strip of columns for `LayoutMode::Scrolling`.
     pub scrolling_columns: Vec<driftwm::layout::modes::ScrollingColumn>,
     /// Saved 2D canvas positions and sizes when leaving `LayoutMode::Canvas`.
-    pub saved_canvas_rects: HashMap<driftwm::stage::ElementId, (Point<i32, Logical>, Size<i32, Logical>)>,
+    pub saved_canvas_rects:
+        HashMap<driftwm::stage::ElementId, (Point<i32, Logical>, Size<i32, Logical>)>,
     /// Saved canvas camera and zoom when leaving `LayoutMode::Canvas`.
     pub saved_canvas_camera: Option<(Point<f64, Logical>, f64)>,
 
@@ -1211,7 +1215,7 @@ impl ClientData for ClientState {
 pub(crate) fn client_is_unrestricted(client: &smithay::reexports::wayland_server::Client) -> bool {
     client
         .get_data::<ClientState>()
-        .is_none_or(|d| !d.is_restricted)
+        .is_some_and(|d| !d.is_restricted)
 }
 
 impl DriftWm {
@@ -1224,11 +1228,15 @@ impl DriftWm {
 
         self.idle_inhibiting_surfaces.retain(|s| s.is_alive());
 
-        let is_inhibited = self.idle_inhibiting_surfaces.iter().any(|surface| {
-            with_states(surface, |states| {
-                surface_primary_scanout_output(surface, states).is_some()
+        let is_inhibited = if self.session_lock.is_locked() {
+            false
+        } else {
+            self.idle_inhibiting_surfaces.iter().any(|surface| {
+                with_states(surface, |states| {
+                    surface_primary_scanout_output(surface, states).is_some()
+                })
             })
-        });
+        };
         self.idle_notifier_state.set_is_inhibited(is_inhibited);
     }
 

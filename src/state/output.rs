@@ -349,6 +349,10 @@ impl DriftWm {
                 }
             }
         }
+
+        if self.session_lock.is_locked() {
+            self.focus_lock_surface();
+        }
     }
 
     /// Effective render transform for `window` in one pass: the pre-zoom,

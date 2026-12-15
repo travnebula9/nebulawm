@@ -59,6 +59,8 @@ const APP_CSS: &str = r#"
 
 struct GuiState {
     model: RefCell<SettingsModel>,
+    main_window: *mut GtkWidget,
+    file_dialog_cancellable: Cell<*mut std::ffi::c_void>,
     suppress_signals: Cell<bool>,
     toml_buffer: *mut GtkTextBuffer,
     toml_feedback: *mut GtkWidget,
@@ -138,6 +140,7 @@ unsafe fn build_main_window(app: *mut GtkApplication) {
             provider,
             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        g_object_unref(provider);
     }
 
     let (initial_model, _) = SettingsModel::load().unwrap_or_else(|_| {
@@ -166,8 +169,11 @@ unsafe fn build_main_window(app: *mut GtkApplication) {
     gtk_label_set_xalign(toml_feedback, 0.0);
     add_css_class(toml_feedback, "row-subtitle");
 
+    let file_dialog_cancellable = g_cancellable_new();
     let state = Rc::new(GuiState {
         model: RefCell::new(initial_model),
+        main_window: win,
+        file_dialog_cancellable: Cell::new(file_dialog_cancellable),
         suppress_signals: Cell::new(false),
         toml_buffer,
         toml_feedback,
@@ -257,12 +263,45 @@ unsafe fn build_main_window(app: *mut GtkApplication) {
     gtk_paned_set_start_child(paned, sidebar);
     gtk_paned_set_end_child(paned, stack);
 
-    add_stack_page(stack, "general", "General & Layout", build_general_page(&state));
-    add_stack_page(stack, "keybindings", "Keybindings", build_keybindings_page(&state));
-    add_stack_page(stack, "appearance", "Appearance", build_appearance_page(&state));
-    add_stack_page(stack, "raw_toml", "Raw TOML", build_raw_toml_page(&state, toml_tv));
+    add_stack_page(
+        stack,
+        "general",
+        "General & Layout",
+        build_general_page(&state),
+    );
+    add_stack_page(
+        stack,
+        "keybindings",
+        "Keybindings",
+        build_keybindings_page(&state),
+    );
+    add_stack_page(
+        stack,
+        "appearance",
+        "Appearance",
+        build_appearance_page(&state),
+    );
+    add_stack_page(
+        stack,
+        "raw_toml",
+        "Raw TOML",
+        build_raw_toml_page(&state, toml_tv),
+    );
 
     state.sync_toml_preview();
+    {
+        let st = Rc::clone(&state);
+        connect_signal(win, "destroy", move |_| {
+            let canc = st.file_dialog_cancellable.replace(ptr::null_mut());
+            if !canc.is_null() {
+                g_cancellable_cancel(canc);
+                g_object_unref(canc);
+            }
+            // Break the Rc<GuiState> cycle held by rebuild callbacks so GuiState
+            // drops cleanly when the window is destroyed.
+            st.rebuild_callbacks.borrow_mut().clear();
+        });
+    }
     gtk_window_set_child(win, paned);
     gtk_window_present(win);
 }
@@ -293,7 +332,7 @@ unsafe fn bind_switch_row(
     subtitle: &str,
     path: &'static [&'static str],
     default: bool,
-) {
+) -> *mut GtkWidget {
     let sw = gtk_switch_new();
     let initial = state.model.borrow().get_bool(path, default);
     gtk_switch_set_active(sw, i32::from(initial));
@@ -316,7 +355,7 @@ unsafe fn bind_switch_row(
             gtk_switch_set_active(sw, i32::from(v));
         }));
     }
-    append_setting_row(card, title, subtitle, sw);
+    append_setting_row(card, title, subtitle, sw)
 }
 
 unsafe fn bind_float_row(
@@ -330,7 +369,7 @@ unsafe fn bind_float_row(
     max: f64,
     step: f64,
     digits: u32,
-) {
+) -> *mut GtkWidget {
     let spin = gtk_spin_button_new_with_range(min, max, step);
     gtk_spin_button_set_digits(spin, digits);
     let initial = state.model.borrow().get_float(path, default);
@@ -355,7 +394,7 @@ unsafe fn bind_float_row(
         }));
     }
 
-    append_setting_row(card, title, subtitle, spin);
+    append_setting_row(card, title, subtitle, spin)
 }
 
 unsafe fn bind_int_row(
@@ -434,7 +473,48 @@ unsafe fn bind_dropdown_row(
     append_setting_row(card, title, subtitle, dd);
 }
 
-unsafe fn bind_entry_row(
+unsafe fn bind_labeled_dropdown_row<F: Fn() + 'static>(
+    state: &Rc<GuiState>,
+    card: *mut GtkWidget,
+    title: &str,
+    subtitle: &str,
+    path: &'static [&'static str],
+    options: &'static [(&'static str, &'static str)],
+    default: &'static str,
+    on_change: F,
+) -> *mut GtkWidget {
+    let cur = state.model.borrow().get_string(path, default);
+    let idx = options.iter().position(|&(val, _)| val == cur).unwrap_or(0);
+    let labels: Vec<&str> = options.iter().map(|&(_, lbl)| lbl).collect();
+    let dd = make_dropdown(&labels, idx);
+
+    {
+        let st = Rc::clone(state);
+        connect_notify(dd, "notify::selected", move |w| {
+            if st.suppress_signals.get() {
+                return;
+            }
+            let sel = gtk_drop_down_get_selected(w) as usize;
+            if let Some(&(val, _)) = options.get(sel) {
+                st.model.borrow_mut().set_string(path, val, default);
+                on_change();
+                st.on_setting_changed();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        state.rebuild_callbacks.borrow_mut().push(Box::new(move || {
+            let c = st.model.borrow().get_string(path, default);
+            let i = options.iter().position(|&(val, _)| val == c).unwrap_or(0);
+            gtk_drop_down_set_selected(dd, i as u32);
+        }));
+    }
+
+    append_setting_row(card, title, subtitle, dd)
+}
+
+unsafe fn bind_file_path_row<F: Fn(&str) + 'static>(
     state: &Rc<GuiState>,
     card: *mut GtkWidget,
     title: &str,
@@ -442,12 +522,17 @@ unsafe fn bind_entry_row(
     path: &'static [&'static str],
     default: &'static str,
     placeholder: &str,
-) {
+    dialog_title: &'static str,
+    on_picked: F,
+) -> *mut GtkWidget {
+    let hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     let entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(entry, cstr(placeholder).as_ptr());
     gtk_widget_set_size_request(entry, 210, -1);
     let cur = state.model.borrow().get_string(path, default);
     set_entry_text(entry, &cur);
+
+    let browse_btn = gtk_button_new_with_label(cstr("Browse...").as_ptr());
 
     {
         let st = Rc::clone(state);
@@ -462,13 +547,36 @@ unsafe fn bind_entry_row(
     }
     {
         let st = Rc::clone(state);
+        let on_picked = Rc::new(on_picked);
+        connect_signal(browse_btn, "clicked", move |_| {
+            let st2 = Rc::clone(&st);
+            let on_picked2 = Rc::clone(&on_picked);
+            open_file_dialog(
+                st.main_window,
+                st.file_dialog_cancellable.get(),
+                dialog_title,
+                move |chosen| {
+                    st2.suppress_signals.set(true);
+                    set_entry_text(entry, &chosen);
+                    st2.suppress_signals.set(false);
+                    st2.model.borrow_mut().set_string(path, &chosen, default);
+                    on_picked2(&chosen);
+                    st2.on_setting_changed();
+                },
+            );
+        });
+    }
+    {
+        let st = Rc::clone(state);
         state.rebuild_callbacks.borrow_mut().push(Box::new(move || {
             let c = st.model.borrow().get_string(path, default);
             set_entry_text(entry, &c);
         }));
     }
 
-    append_setting_row(card, title, subtitle, entry);
+    gtk_box_append(hbox, entry);
+    gtk_box_append(hbox, browse_btn);
+    append_setting_row(card, title, subtitle, hbox)
 }
 
 unsafe fn bind_color_row(
@@ -478,9 +586,21 @@ unsafe fn bind_color_row(
     subtitle: &str,
     path: &'static [&'static str],
     default: &'static str,
-) {
+) -> *mut GtkWidget {
+    bind_color_row_alpha(state, card, title, subtitle, path, default, true)
+}
+
+unsafe fn bind_color_row_alpha(
+    state: &Rc<GuiState>,
+    card: *mut GtkWidget,
+    title: &str,
+    subtitle: &str,
+    path: &'static [&'static str],
+    default: &'static str,
+    with_alpha: bool,
+) -> *mut GtkWidget {
     let dialog = gtk_color_dialog_new();
-    gtk_color_dialog_set_with_alpha(dialog, 1);
+    gtk_color_dialog_set_with_alpha(dialog, i32::from(with_alpha));
     let color_btn = gtk_color_dialog_button_new(dialog);
 
     let initial_hex = state.model.borrow().get_string(path, default);
@@ -495,7 +615,11 @@ unsafe fn bind_color_row(
             }
             let ptr = gtk_color_dialog_button_get_rgba(w);
             if !ptr.is_null() {
-                let hex = rgba_to_hex(&*ptr);
+                let mut rgba = *ptr;
+                if !with_alpha {
+                    rgba.alpha = 1.0;
+                }
+                let hex = rgba_to_hex(&rgba);
                 st.model.borrow_mut().set_string(path, &hex, default);
                 st.on_setting_changed();
             }
@@ -510,7 +634,7 @@ unsafe fn bind_color_row(
         }));
     }
 
-    append_setting_row(card, title, subtitle, color_btn);
+    append_setting_row(card, title, subtitle, color_btn)
 }
 
 // ============================================================================
@@ -686,7 +810,12 @@ unsafe fn build_keybindings_page(state: &Rc<GuiState>) -> *mut GtkWidget {
     }
     gtk_box_append(combo_hbox, combo_entry);
     gtk_box_append(combo_hbox, record_btn);
-    append_setting_row(editor_card, "Shortcut", "Record a key chord or type it", combo_hbox);
+    append_setting_row(
+        editor_card,
+        "Shortcut",
+        "Record a key chord or type it",
+        combo_hbox,
+    );
 
     let preset_labels: Vec<&str> = std::iter::once("Preset...")
         .chain(PRESET_ACTIONS.iter().map(|(_, label)| *label))
@@ -716,7 +845,10 @@ unsafe fn build_keybindings_page(state: &Rc<GuiState>) -> *mut GtkWidget {
         connect_signal(apply_kb_btn, "clicked", move |_| {
             let combo = get_entry_text(combo_entry);
             let act = get_entry_text(action_entry);
-            match st.model.borrow_mut().set_keybinding(&combo, &act) {
+            // Drop the mutable borrow before `populate_keybindings_list` /
+            // `on_setting_changed` immutably borrow `st.model`.
+            let result = st.model.borrow_mut().set_keybinding(&combo, &act);
+            match result {
                 Ok(()) => {
                     st.set_kb_feedback("");
                     populate_keybindings_list(&st);
@@ -756,7 +888,7 @@ unsafe fn build_keybindings_page(state: &Rc<GuiState>) -> *mut GtkWidget {
     let (list_outer, list_card) = make_section_card("Shortcuts", None);
 
     let filter_entry = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(filter_entry, cstr("Filter shortcuts...").as_ptr());
+    gtk_search_entry_set_placeholder_text(filter_entry, cstr("Filter shortcuts...").as_ptr());
     gtk_widget_set_hexpand(filter_entry, 1);
     append_setting_row(list_card, "Search", "", filter_entry);
 
@@ -983,11 +1115,176 @@ unsafe fn build_appearance_page(state: &Rc<GuiState>) -> *mut GtkWidget {
     );
     gtk_box_append(page, dec_outer);
 
-    // 2. Backdrop Blur & Wallpaper
-    let (bg_outer, bg_card) = make_section_card("Blur & Background", None);
+    // 2. Wallpaper & Background
+    let (wp_outer, wp_card) = make_section_card("Wallpaper & Background", None);
+    let wp_mode_row: Rc<Cell<*mut GtkWidget>> = Rc::new(Cell::new(ptr::null_mut()));
+    let wp_color_row: Rc<Cell<*mut GtkWidget>> = Rc::new(Cell::new(ptr::null_mut()));
+    let wp_scale_row: Rc<Cell<*mut GtkWidget>> = Rc::new(Cell::new(ptr::null_mut()));
+    let wp_mirror_row: Rc<Cell<*mut GtkWidget>> = Rc::new(Cell::new(ptr::null_mut()));
+
+    let sync_wp_sensitivity: Rc<dyn Fn()> = {
+        let st = Rc::clone(state);
+        let mode_row = Rc::clone(&wp_mode_row);
+        let color_row = Rc::clone(&wp_color_row);
+        let scale_row = Rc::clone(&wp_scale_row);
+        let mirror_row = Rc::clone(&wp_mirror_row);
+        Rc::new(move || {
+            let model = st.model.borrow();
+            let bg_type = model.get_string(&["background", "type"], "default");
+            let wp_mode = model.get_string(&["background", "wallpaper_mode"], "fill");
+            drop(model);
+
+            let is_wallpaper = bg_type == "wallpaper";
+            let is_image = is_wallpaper || bg_type == "tile";
+            let is_tiled = bg_type == "tile" || (is_wallpaper && wp_mode == "tile");
+            let uses_scale = is_tiled || (is_wallpaper && wp_mode == "center");
+
+            let set_sens = |cell: &Rc<Cell<*mut GtkWidget>>, enabled: bool| {
+                let w = cell.get();
+                if !w.is_null() {
+                    gtk_widget_set_sensitive(w, i32::from(enabled));
+                }
+            };
+            set_sens(&mode_row, is_wallpaper);
+            set_sens(&color_row, is_image);
+            set_sens(&scale_row, uses_scale);
+            set_sens(&mirror_row, is_tiled);
+        })
+    };
+
+    {
+        let sync = Rc::clone(&sync_wp_sensitivity);
+        bind_labeled_dropdown_row(
+            state,
+            wp_card,
+            "Background Type",
+            "Fixed screen wallpaper, scrolling canvas tile, dot grid, GLSL shader, or external daemon",
+            &["background", "type"],
+            &[
+                ("default", "Default (Dot Grid)"),
+                ("wallpaper", "Wallpaper (Fixed to Screen)"),
+                ("tile", "Tile (Scrolls with Canvas)"),
+                ("shader", "Custom GLSL Shader"),
+                ("none", "None (External Daemon)"),
+            ],
+            "default",
+            move || sync(),
+        );
+    }
+
+    {
+        let st = Rc::clone(state);
+        let sync = Rc::clone(&sync_wp_sensitivity);
+        bind_file_path_row(
+            state,
+            wp_card,
+            "Wallpaper / Shader Path",
+            "Image (PNG/JPEG/TIFF) or .glsl shader file",
+            &["background", "path"],
+            "",
+            "~/Pictures/wallpaper.jpg",
+            "Choose Wallpaper or Shader",
+            move |chosen| {
+                let cur_type = st
+                    .model
+                    .borrow()
+                    .get_string(&["background", "type"], "default");
+                if matches!(cur_type.as_str(), "default" | "none") {
+                    let lower = chosen.to_ascii_lowercase();
+                    let next_type = if lower.ends_with(".glsl") {
+                        "shader"
+                    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+                        "tile"
+                    } else {
+                        "wallpaper"
+                    };
+                    st.model
+                        .borrow_mut()
+                        .set_string(&["background", "type"], next_type, "default");
+                    st.refresh_all_views();
+                } else {
+                    sync();
+                }
+            },
+        );
+    }
+
+    {
+        let sync = Rc::clone(&sync_wp_sensitivity);
+        let row = bind_labeled_dropdown_row(
+            state,
+            wp_card,
+            "Wallpaper Fit Mode",
+            "Fit & Center align to the usable screen area below bars/panels",
+            &["background", "wallpaper_mode"],
+            &[
+                ("fill", "Fill (Crop to Screen)"),
+                ("fit", "Fit Screen (Centered Below Bar)"),
+                ("stretch", "Stretch to Screen"),
+                ("center", "Center (Native Size)"),
+                ("tile", "Tile Across Screen"),
+            ],
+            "fill",
+            move || sync(),
+        );
+        wp_mode_row.set(row);
+    }
+
+    {
+        let row = bind_color_row_alpha(
+            state,
+            wp_card,
+            "Backdrop Fill Color",
+            "Solid color behind transparent PNG wallpapers and Fit/Center bars",
+            &["background", "color"],
+            "#000000",
+            false,
+        );
+        wp_color_row.set(row);
+    }
+
+    {
+        let row = bind_float_row(
+            state,
+            wp_card,
+            "Tile / Center Scale",
+            "Scale multiplier for Tile and Center modes (lower to fit more tiles)",
+            &["background", "wallpaper_scale"],
+            1.0,
+            0.05,
+            4.0,
+            0.05,
+            2,
+        );
+        wp_scale_row.set(row);
+    }
+
+    {
+        let row = bind_switch_row(
+            state,
+            wp_card,
+            "Mirror Tile Edges",
+            "Reflect alternating tiles so non-seamless images repeat cleanly",
+            &["background", "mirror_tile"],
+            false,
+        );
+        wp_mirror_row.set(row);
+    }
+
+    {
+        let sync = Rc::clone(&sync_wp_sensitivity);
+        state.rebuild_callbacks.borrow_mut().push(Box::new(move || {
+            sync();
+        }));
+    }
+    sync_wp_sensitivity();
+    gtk_box_append(page, wp_outer);
+
+    // 3. Backdrop Blur
+    let (blur_outer, blur_card) = make_section_card("Backdrop Blur", None);
     bind_switch_row(
         state,
-        bg_card,
+        blur_card,
         "Window Backdrop Blur",
         "Frosted glass Kawase blur behind windows",
         &["decorations", "blur"],
@@ -995,7 +1292,7 @@ unsafe fn build_appearance_page(state: &Rc<GuiState>) -> *mut GtkWidget {
     );
     bind_int_row(
         state,
-        bg_card,
+        blur_card,
         "Blur Radius (Passes)",
         "Number of Kawase blur passes",
         &["effects", "blur_radius"],
@@ -1006,7 +1303,7 @@ unsafe fn build_appearance_page(state: &Rc<GuiState>) -> *mut GtkWidget {
     );
     bind_float_row(
         state,
-        bg_card,
+        blur_card,
         "Blur Strength",
         "Per-pass blur spread multiplier",
         &["effects", "blur_strength"],
@@ -1016,25 +1313,7 @@ unsafe fn build_appearance_page(state: &Rc<GuiState>) -> *mut GtkWidget {
         0.1,
         1,
     );
-    bind_dropdown_row(
-        state,
-        bg_card,
-        "Background Type",
-        "\"default\" = dot grid; \"shader\" = GLSL; \"wallpaper\" = image; \"none\" = external",
-        &["background", "type"],
-        &["default", "shader", "tile", "wallpaper", "none"],
-        "default",
-    );
-    bind_entry_row(
-        state,
-        bg_card,
-        "Wallpaper / Shader Path",
-        "Path to image or .glsl shader file",
-        &["background", "path"],
-        "",
-        "~/Pictures/wallpaper.jpg",
-    );
-    gtk_box_append(page, bg_outer);
+    gtk_box_append(page, blur_outer);
 
     page
 }

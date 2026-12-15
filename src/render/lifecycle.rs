@@ -72,20 +72,16 @@ pub fn refresh_ext_workspaces(state: &mut crate::state::DriftWm) {
         }
     }
 
-    let mode_bookmark = if state.layout_mode != driftwm::layout::modes::LayoutMode::Canvas {
-        let mode_name = state.layout_mode.as_str();
-        state
-            .bookmarks
-            .keys()
-            .find(|k| {
-                let lower = k.to_ascii_lowercase();
-                let suffix = lower.split_once(':').map(|(_, m)| m).unwrap_or(&lower);
-                suffix == mode_name
-            })
-            .cloned()
-    } else {
-        None
-    };
+    let mode_name = state.layout_mode.as_str();
+    let mode_bookmark = state
+        .bookmarks
+        .keys()
+        .find(|k| {
+            let lower = k.to_ascii_lowercase();
+            let suffix = lower.split_once(':').map(|(_, m)| m).unwrap_or(&lower);
+            suffix == mode_name
+        })
+        .cloned();
 
     let active = mode_bookmark.or_else(|| {
         state

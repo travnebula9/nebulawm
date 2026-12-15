@@ -368,6 +368,16 @@ pub struct CanvasLayerInfo {
 /// Deriving the name from the wayland display lets each compositor instance own
 /// a distinct socket and lets `driftwm msg` auto-target the session it runs in.
 pub fn socket_path(wayland_display: &str) -> Result<PathBuf, String> {
+    if wayland_display.is_empty()
+        || wayland_display.contains('/')
+        || wayland_display.contains('\\')
+        || wayland_display.contains("..")
+        || wayland_display.contains('\0')
+    {
+        return Err(format!(
+            "invalid WAYLAND_DISPLAY value: {wayland_display:?}"
+        ));
+    }
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|dir| !dir.is_empty())
         .ok_or("XDG_RUNTIME_DIR is not set, so there is no IPC socket directory")?;
@@ -787,5 +797,15 @@ mod tests {
             socket_path_in(Path::new("/run/user/1000"), "wayland-1"),
             PathBuf::from("/run/user/1000/driftwm/ipc-wayland-1.sock")
         );
+    }
+
+    #[test]
+    fn socket_path_rejects_traversal_and_empty_display() {
+        for bad in ["", "../evil", "a/b", "a\\b", "wayland..1", "foo\0bar"] {
+            assert!(
+                socket_path(bad).is_err(),
+                "WAYLAND_DISPLAY={bad:?} must be rejected"
+            );
+        }
     }
 }

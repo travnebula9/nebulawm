@@ -122,8 +122,10 @@ pub fn default_session_path() -> Option<PathBuf> {
 /// the caller can convert its entries before using them; quarantining those
 /// instead would silently drop every suspended window on upgrade.
 pub fn read(path: &Path) -> SessionEnvelope {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
+    use std::io::Read as _;
+    const MAX_SESSION_BYTES: u64 = 4 * 1024 * 1024;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return SessionEnvelope::empty();
         }
@@ -136,6 +138,37 @@ pub fn read(path: &Path) -> SessionEnvelope {
             return SessionEnvelope::empty();
         }
     };
+    let meta = match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_SESSION_BYTES => meta,
+        Ok(meta) => {
+            tracing::warn!(
+                "session store rejected (is_file={}, len={}); quarantining",
+                meta.is_file(),
+                meta.len()
+            );
+            quarantine(path, "unreadable");
+            return SessionEnvelope::empty();
+        }
+        Err(err) => {
+            tracing::warn!("session store stat failed ({err}); quarantining");
+            quarantine(path, "unreadable");
+            return SessionEnvelope::empty();
+        }
+    };
+    let mut content = String::with_capacity(meta.len().min(MAX_SESSION_BYTES) as usize);
+    if let Err(err) = file
+        .take(MAX_SESSION_BYTES + 1)
+        .read_to_string(&mut content)
+    {
+        tracing::warn!("session store unreadable ({err}); quarantining");
+        quarantine(path, "unreadable");
+        return SessionEnvelope::empty();
+    }
+    if content.len() as u64 > MAX_SESSION_BYTES {
+        tracing::warn!("session store exceeds {MAX_SESSION_BYTES} bytes; quarantining");
+        quarantine(path, "corrupt");
+        return SessionEnvelope::empty();
+    }
     match serde_json::from_str::<SessionEnvelope>(&content) {
         Ok(envelope) if (MIN_READABLE_VERSION..=VERSION).contains(&envelope.version) => envelope,
         _ => {
@@ -150,8 +183,13 @@ pub fn read(path: &Path) -> SessionEnvelope {
 /// other's, then rename over the target. `fsync` flushes the file before the
 /// rename, at the cost of blocking the caller.
 pub fn write(path: &Path, envelope: &SessionEnvelope, fsync: bool) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    if let Some(dir) = path.parent()
+        && !dir.exists()
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
     }
     let json = serde_json::to_string_pretty(envelope)?;
 
@@ -176,12 +214,17 @@ pub fn write_private(tmp: &Path, path: &Path, bytes: &[u8], fsync: bool) -> std:
         .create_new(true)
         .mode(0o600)
         .open(tmp)?;
-    file.write_all(bytes)?;
-    if fsync {
-        file.sync_all()?;
+    let res = file
+        .write_all(bytes)
+        .and_then(|()| if fsync { file.sync_all() } else { Ok(()) })
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(tmp, path)
+        });
+    if res.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    drop(file);
-    std::fs::rename(tmp, path)
+    res
 }
 
 /// Split entries into those to materialize now and those to carry forward

@@ -2335,3 +2335,176 @@ fn a_lock_surface_for_a_removed_output_does_not_evict_the_survivors_prompt() {
         "the orphaned surface must not be recorded on any output"
     );
 }
+
+#[test]
+fn ipc_blocks_sensitive_commands_while_locked_but_allows_cursor_and_layout() {
+    use crate::ipc::dispatch;
+    use crate::ipc::protocol::{Request, ScreenshotTarget};
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    map_window(&mut f, id, "secret", (400, 300));
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    assert!(f.state().session_lock.is_locked());
+
+    for blocked in [
+        Request::State,
+        Request::Action("quit".into()),
+        Request::Close(None),
+        Request::Focus(None),
+        Request::Screenshot {
+            target: ScreenshotTarget::Viewport,
+            scale: 1.0,
+            path: "/tmp/should-not-write.png".into(),
+        },
+        Request::LayoutMode(Some("monocle".into())),
+    ] {
+        let reply = dispatch(blocked.clone(), f.state());
+        assert_eq!(
+            reply,
+            Err("session is locked".to_string()),
+            "{blocked:?} must be rejected while locked"
+        );
+    }
+
+    assert!(dispatch(Request::Cursor, f.state()).is_ok());
+    assert!(dispatch(Request::Layout { short: false }, f.state()).is_ok());
+}
+
+#[test]
+fn foreign_toplevel_and_ext_workspace_are_ignored_while_locked() {
+    use driftwm::protocols::ext_workspace::ExtWorkspaceHandler;
+    use driftwm::protocols::foreign_toplevel::ForeignToplevelHandler;
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let surface = map_window(&mut f, id, "app", (400, 300));
+    let window = window_by_app_id(&mut f, "app").unwrap();
+    let wl_surface = server_surface(&window);
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+
+    f.state().close(wl_surface);
+    f.state().workspace_activate("monocle".into());
+    f.state().workspace_create("sneaky".into());
+    f.roundtrip(id);
+
+    assert!(
+        !f.client(id).window(&surface).close_requested,
+        "foreign_toplevel.close must be ignored while locked"
+    );
+    assert_ne!(
+        f.state().layout_mode,
+        driftwm::layout::modes::LayoutMode::Monocle,
+        "ext_workspace.activate must be ignored while locked"
+    );
+    assert!(
+        !f.state().bookmarks.contains_key("sneaky"),
+        "ext_workspace.create must be ignored while locked"
+    );
+}
+
+#[test]
+fn ipc_subscribe_is_rejected_while_locked() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    map_window(&mut f, id, "secret-title", (400, 300));
+
+    let dir = std::env::temp_dir().join(format!(
+        "nebulawm-lock-sub-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let sock_path = dir.join("ipc.sock");
+    let _server = crate::ipc::IpcServer::new_at(&f.state().loop_handle.clone(), sock_path.clone())
+        .expect("start IPC server");
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    assert!(f.state().session_lock.is_locked());
+
+    let mut stream = UnixStream::connect(&sock_path).expect("connect to IPC");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream.write_all(b"\"Subscribe\"\n").unwrap();
+    stream.flush().unwrap();
+
+    for _ in 0..5 {
+        f.pump(1);
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read subscribe reply");
+    let reply: crate::ipc::protocol::Reply = serde_json::from_str(&line).expect("parse reply");
+    assert_eq!(reply, Err("session is locked".to_string()));
+    assert!(
+        f.state().ipc_subscribers.is_empty(),
+        "locked subscribe must not register a subscriber"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn output_management_and_activation_are_hardened_and_blocked_while_locked() {
+    use driftwm::protocols::output_management::{OutputManagementHandler, RequestedHeadConfig};
+
+    let mut f = Fixture::new();
+    let out = f.add_output(1, (1920, 1080));
+    let out_name = out.name();
+    let id = f.add_client();
+    let surface = map_window(&mut f, id, "app", (400, 300));
+
+    // Extreme scale must be rejected even while unlocked.
+    let huge_scale = vec![RequestedHeadConfig {
+        output_name: out_name.clone(),
+        enabled: true,
+        mode_index: None,
+        custom_mode: None,
+        position: None,
+        transform: None,
+        scale: Some(1000.0),
+    }];
+    assert!(
+        !f.state().apply_output_config(huge_scale),
+        "extreme output scale must be rejected"
+    );
+
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    assert!(f.state().session_lock.is_locked());
+
+    let valid_cfg = vec![RequestedHeadConfig {
+        output_name: out_name,
+        enabled: true,
+        mode_index: None,
+        custom_mode: None,
+        position: None,
+        transform: None,
+        scale: Some(2.0),
+    }];
+    assert!(
+        !f.state().apply_output_config(valid_cfg),
+        "output config changes must be rejected while locked"
+    );
+
+    f.client(id).request_activation_token(&surface, true);
+    f.roundtrip(id);
+    assert!(
+        f.state().cursor.exec_cursor_deadline.is_none(),
+        "locked activation token request must not arm the loading cursor"
+    );
+}

@@ -18,25 +18,69 @@ pub const DEFAULT_KEYBINDINGS: &[(&str, &str, &str)] = &[
     ("mod+f", "toggle-fullscreen", "Toggle fullscreen"),
     ("mod+m", "fit-window-snapped", "Fit window + snap cluster"),
     ("mod+shift+m", "fit-window", "Fit focused window"),
-    ("mod+t", "toggle-pin-to-screen", "Pin/unpin window to screen"),
+    (
+        "mod+t",
+        "toggle-pin-to-screen",
+        "Pin/unpin window to screen",
+    ),
     ("mod+c", "center-window", "Center focused window"),
-    ("mod+x", "focus-center", "Focus & center window under pointer"),
-    ("mod+a", "home-toggle", "Jump to canvas origin (0, 0) and back"),
-    ("mod+l", "set-layout-mode cycle", "Cycle layout mode (Canvas / Scrolling / Tiling / Monocle)"),
+    (
+        "mod+x",
+        "focus-center",
+        "Focus & center window under pointer",
+    ),
+    (
+        "mod+a",
+        "home-toggle",
+        "Jump to canvas origin (0, 0) and back",
+    ),
+    (
+        "mod+l",
+        "set-layout-mode cycle",
+        "Cycle layout mode (Canvas / Scrolling / Tiling / Monocle)",
+    ),
     ("mod+up", "focus-nearest up", "Focus nearest window up"),
-    ("mod+down", "focus-nearest down", "Focus nearest window down"),
-    ("mod+left", "focus-nearest left", "Focus nearest window left"),
-    ("mod+right", "focus-nearest right", "Focus nearest window right"),
+    (
+        "mod+down",
+        "focus-nearest down",
+        "Focus nearest window down",
+    ),
+    (
+        "mod+left",
+        "focus-nearest left",
+        "Focus nearest window left",
+    ),
+    (
+        "mod+right",
+        "focus-nearest right",
+        "Focus nearest window right",
+    ),
     ("mod+shift+up", "move-to-snap up", "Move window to snap up"),
-    ("mod+shift+down", "move-to-snap down", "Move window to snap down"),
-    ("mod+shift+left", "move-to-snap left", "Move window to snap left"),
-    ("mod+shift+right", "move-to-snap right", "Move window to snap right"),
+    (
+        "mod+shift+down",
+        "move-to-snap down",
+        "Move window to snap down",
+    ),
+    (
+        "mod+shift+left",
+        "move-to-snap left",
+        "Move window to snap left",
+    ),
+    (
+        "mod+shift+right",
+        "move-to-snap right",
+        "Move window to snap right",
+    ),
     ("mod+ctrl+up", "pan-viewport up", "Pan viewport up"),
     ("mod+ctrl+down", "pan-viewport down", "Pan viewport down"),
     ("mod+ctrl+left", "pan-viewport left", "Pan viewport left"),
     ("mod+ctrl+right", "pan-viewport right", "Pan viewport right"),
     ("alt+tab", "cycle-windows forward", "Cycle windows forward"),
-    ("alt+shift+tab", "cycle-windows backward", "Cycle windows backward"),
+    (
+        "alt+shift+tab",
+        "cycle-windows backward",
+        "Cycle windows backward",
+    ),
     ("mod+equal", "zoom-in", "Zoom in"),
     ("mod+minus", "zoom-out", "Zoom out"),
     ("mod+0", "zoom-reset", "Reset zoom to 100%"),
@@ -50,22 +94,74 @@ pub const DEFAULT_KEYBINDINGS: &[(&str, &str, &str)] = &[
     ("mod+shift+2", "set-bookmark 2", "Save bookmark 2"),
     ("mod+shift+3", "set-bookmark 3", "Save bookmark 3"),
     ("mod+shift+4", "set-bookmark 4", "Save bookmark 4"),
-    ("mod+alt+up", "send-to-output up", "Send window to output up"),
-    ("mod+alt+down", "send-to-output down", "Send window to output down"),
-    ("mod+alt+left", "send-to-output left", "Send window to output left"),
-    ("mod+alt+right", "send-to-output right", "Send window to output right"),
+    (
+        "mod+alt+up",
+        "send-to-output up",
+        "Send window to output up",
+    ),
+    (
+        "mod+alt+down",
+        "send-to-output down",
+        "Send window to output down",
+    ),
+    (
+        "mod+alt+left",
+        "send-to-output left",
+        "Send window to output left",
+    ),
+    (
+        "mod+alt+right",
+        "send-to-output right",
+        "Send window to output right",
+    ),
     ("mod+Escape", "spawn noctalia msg lock", "Lock screen"),
     ("mod+ctrl+shift+q", "quit", "Exit compositor"),
-    ("XF86AudioRaiseVolume", "spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+", "Volume up"),
-    ("XF86AudioLowerVolume", "spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-", "Volume down"),
-    ("XF86AudioMute", "spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", "Mute audio"),
-    ("XF86MonBrightnessUp", "spawn brightnessctl set +5%", "Brightness up"),
-    ("XF86MonBrightnessDown", "spawn brightnessctl set 5%-", "Brightness down"),
-    ("XF86AudioPlay", "spawn playerctl play-pause", "Media play/pause"),
+    (
+        "XF86AudioRaiseVolume",
+        "spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+",
+        "Volume up",
+    ),
+    (
+        "XF86AudioLowerVolume",
+        "spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-",
+        "Volume down",
+    ),
+    (
+        "XF86AudioMute",
+        "spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+        "Mute audio",
+    ),
+    (
+        "XF86MonBrightnessUp",
+        "spawn brightnessctl set +5%",
+        "Brightness up",
+    ),
+    (
+        "XF86MonBrightnessDown",
+        "spawn brightnessctl set 5%-",
+        "Brightness down",
+    ),
+    (
+        "XF86AudioPlay",
+        "spawn playerctl play-pause",
+        "Media play/pause",
+    ),
     ("XF86AudioNext", "spawn playerctl next", "Media next track"),
-    ("XF86AudioPrev", "spawn playerctl previous", "Media previous track"),
-    ("Print", "spawn grim - | wl-copy", "Full screenshot to clipboard"),
-    ("shift+Print", "spawn grim -g \"$(slurp -d)\" - | wl-copy", "Region screenshot to clipboard"),
+    (
+        "XF86AudioPrev",
+        "spawn playerctl previous",
+        "Media previous track",
+    ),
+    (
+        "Print",
+        "spawn grim - | wl-copy",
+        "Full screenshot to clipboard",
+    ),
+    (
+        "shift+Print",
+        "spawn grim -g \"$(slurp -d)\" - | wl-copy",
+        "Region screenshot to clipboard",
+    ),
 ];
 
 /// Common preset actions for the GUI action picker dropdown.
@@ -155,7 +251,8 @@ impl SettingsModel {
         let mut cleaned = self.table.clone();
         Self::prune_empty_tables(&mut cleaned);
         if cleaned.is_empty() {
-            "# NebulaWM configuration\n# All settings currently use built-in defaults.\n".to_string()
+            "# NebulaWM configuration\n# All settings currently use built-in defaults.\n"
+                .to_string()
         } else {
             let body = toml::to_string_pretty(&cleaned).unwrap_or_default();
             format!("# NebulaWM configuration\n\n{body}")
@@ -175,16 +272,22 @@ impl SettingsModel {
         let (_cfg, warnings) =
             driftwm::config::Config::from_toml_collect(&toml_str).map_err(|e| e.to_string())?;
 
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
+        if let Some(parent) = self.path.parent()
+            && !parent.exists()
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder
+                .create(parent)
                 .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
         }
 
-        let tmp_path = self.path.with_extension("toml.tmp");
-        std::fs::write(&tmp_path, &toml_str)
-            .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &self.path)
-            .map_err(|e| format!("Failed to rename temp file to {}: {e}", self.path.display()))?;
+        let mut tmp = self.path.as_os_str().to_owned();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let tmp_path = PathBuf::from(tmp);
+        driftwm::session::write_private(&tmp_path, &self.path, toml_str.as_bytes(), false)
+            .map_err(|e| format!("Failed to save {}: {e}", self.path.display()))?;
 
         Ok(warnings)
     }
@@ -224,11 +327,13 @@ impl SettingsModel {
                 cur.insert((*segment).to_string(), value);
                 return;
             }
-            cur = cur
+            let slot = cur
                 .entry((*segment).to_string())
-                .or_insert_with(|| Value::Table(Table::new()))
-                .as_table_mut()
-                .expect("intermediate node should be a table");
+                .or_insert_with(|| Value::Table(Table::new()));
+            if !slot.is_table() {
+                *slot = Value::Table(Table::new());
+            }
+            cur = slot.as_table_mut().unwrap();
         }
     }
 
@@ -522,5 +627,78 @@ mod tests {
         model.set_string(&["mod_key"], "super", "super");
         model.reset_keybinding("mod+return");
         assert_eq!(model.get_string(&["mod_key"], "super"), "super");
+    }
+
+    #[test]
+    fn wallpaper_mode_scale_and_mirror_roundtrip_cleanly() {
+        let mut model = SettingsModel {
+            path: PathBuf::from("/tmp/test-nebulawm-wallpaper.toml"),
+            table: Table::new(),
+        };
+
+        model.set_string(&["background", "type"], "wallpaper", "default");
+        model.set_string(&["background", "path"], "~/Pictures/logo.jpg", "");
+        model.set_string(&["background", "wallpaper_mode"], "fit", "fill");
+        model.set_string(&["background", "color"], "#112233", "#000000");
+        model.set_float(&["background", "wallpaper_scale"], 0.25, 1.0);
+        model.set_bool(&["background", "mirror_tile"], true, false);
+
+        let warnings = model.validate().expect("wallpaper TOML must be valid");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let toml_out = model.to_toml_string();
+        let (reloaded, reload_warnings) =
+            SettingsModel::from_toml_str(model.path.clone(), &toml_out).unwrap();
+        assert!(reload_warnings.is_empty());
+        assert_eq!(
+            reloaded.get_string(&["background", "wallpaper_mode"], "fill"),
+            "fit"
+        );
+        assert_eq!(
+            reloaded.get_float(&["background", "wallpaper_scale"], 1.0),
+            0.25
+        );
+        assert!(reloaded.get_bool(&["background", "mirror_tile"], false));
+
+        model.set_string(&["background", "wallpaper_mode"], "tile", "fill");
+        let warnings = model.validate().expect("tile wallpaper TOML must be valid");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    }
+
+    #[test]
+    fn save_writes_config_atomically_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("nebulawm-gui-model-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+
+        let mut model = SettingsModel {
+            path: cfg_path.clone(),
+            table: Table::new(),
+        };
+        model.set_string(&["background", "wallpaper_mode"], "fit", "fill");
+        model.save().expect("save succeeds");
+
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "saved config.toml must have 0600 permissions");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_path_overwrites_non_table_intermediate_without_panicking() {
+        let mut model = SettingsModel {
+            path: PathBuf::from("/tmp/unused-config.toml"),
+            table: Table::new(),
+        };
+        model
+            .table
+            .insert("background".into(), Value::String("corrupt".into()));
+        model.set_string(&["background", "wallpaper_mode"], "fit", "fill");
+        assert_eq!(
+            model.get_string(&["background", "wallpaper_mode"], "fill"),
+            "fit"
+        );
     }
 }

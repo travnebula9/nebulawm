@@ -19,6 +19,7 @@ Tile {
     property int signal: 0
     property var networks: []
     property string pending: ""
+    property string pendingBssid: ""
     property string error: ""
     property bool refreshQueued: false
     property bool rescanQueued: false
@@ -32,27 +33,50 @@ Tile {
     onClicked: popover.toggle()
     onAvailableChanged: if (available) monitor.running = true
 
+    function splitEscaped(line) {
+        const fields = []
+        let cur = ""
+        let esc = false
+        for (let i = 0; i < line.length; i++) {
+            const ch = line[i]
+            if (esc) {
+                cur += ch
+                esc = false
+            } else if (ch === "\\") {
+                esc = true
+            } else if (ch === ":") {
+                fields.push(cur)
+                cur = ""
+            } else {
+                cur += ch
+            }
+        }
+        fields.push(cur)
+        return fields
+    }
+
     function refresh(rescan) {
         if (refresher.running) {
             refreshQueued = true
             rescanQueued = rescanQueued || rescan
             return
         }
-        refresher.command = ["sh", "-c", `nmcli radio wifi; echo @@; nmcli -t -e no -f TYPE,STATE,DEVICE dev; echo @@; nmcli -t -e no -f TYPE,NAME con show; echo @@; nmcli -t -e no -f ACTIVE,SIGNAL,SECURITY,SSID dev wifi list --rescan ${rescan ? "yes" : "no"}`]
+        // Use ASCII Record Separator (0x1e) and escaped nmcli terse output so
+        // an adversarial SSID containing newlines, colons, or `@@` cannot split
+        // sections or forge fields.
+        refresher.command = ["sh", "-c", `nmcli radio wifi; printf '\\036'; nmcli -t -e yes -f TYPE,STATE,DEVICE dev; printf '\\036'; nmcli -t -e yes -f TYPE,UUID,NAME con show; printf '\\036'; nmcli -t -e yes -f ACTIVE,SIGNAL,SECURITY,BSSID,SSID dev wifi list --rescan ${rescan ? "yes" : "no"}`]
         refresher.running = true
     }
 
     function parse(text) {
-        // Marker lines rather than a joined separator, so an empty section
-        // (no devices, no profiles) still yields four parts.
-        const sections = text.split(/^@@$/m)
+        const sections = text.split("\x1e")
         if (sections.length < 4) return
         const [radioText, devices, connections, list] = sections
         radio = radioText.trim() === "enabled"
         hasWifi = false
         wired = false
         for (const line of devices.trim().split("\n")) {
-            const [type, state, name] = line.split(":")
+            const [type, state, name] = splitEscaped(line)
             if (type === "wifi") {
                 hasWifi = true
                 device = name || ""
@@ -60,26 +84,34 @@ Tile {
                 wired = true
             }
         }
-        // Saved networks by profile name, which nmcli sets to the SSID unless
-        // the user renamed the profile.
-        const known = new Set()
+        // Saved networks by profile name -> validated UUID, avoiding passing
+        // raw untrusted SSIDs as nmcli positional keywords/flags.
+        const known = new Map()
+        const uuidRe = /^[0-9a-fA-F-]+$/
         for (const line of connections.trim().split("\n")) {
-            const type = line.substring(0, line.indexOf(":"))
-            if (type === "802-11-wireless") known.add(line.substring(type.length + 1))
+            const parts = splitEscaped(line)
+            if (parts.length < 3) continue
+            const [type, uuid, name] = parts
+            if (type === "802-11-wireless" && uuidRe.test(uuid) && name) known.set(name, uuid)
         }
         // One row per SSID: the active band, else the strongest.
+        const bssidRe = /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/
         const bySsid = new Map()
         for (const line of list.trim().split("\n")) {
-            const parts = line.split(":")
-            if (parts.length < 4) continue
+            const parts = splitEscaped(line)
+            if (parts.length < 5) continue
+            const bssid = parts[3]
+            const ssidVal = parts.slice(4).join(":")
+            if (!ssidVal || !bssidRe.test(bssid)) continue
             const entry = {
                 active: parts[0] === "yes",
                 signal: Number(parts[1]),
                 security: parts[2],
-                ssid: parts.slice(3).join(":"),
+                bssid: bssid,
+                ssid: ssidVal,
+                uuid: known.get(ssidVal) || "",
             }
-            if (!entry.ssid) continue
-            entry.known = known.has(entry.ssid)
+            entry.known = entry.uuid !== ""
             const seen = bySsid.get(entry.ssid)
             if (!seen || entry.active || (!seen.active && entry.signal > seen.signal)) bySsid.set(entry.ssid, entry)
         }
@@ -91,25 +123,30 @@ Tile {
         signal = active ? active.signal : 0
     }
 
-    function run(target, command) {
+    function run(target, command, stdinPayload) {
         if (runner.running) return
         error = ""
         pending = ""
+        pendingBssid = ""
         runner.target = target
+        runner.stdinPayload = stdinPayload || ""
         runner.command = command
         runner.running = true
     }
 
     function tap(network) {
         if (network.active) {
-            // `connection down` leaves the device free to autoconnect elsewhere,
-            // where `device disconnect` would block it until a manual connect.
-            run("disconnect", ["nmcli", "connection", "down", "id", network.ssid])
-        } else if (network.known || network.security === "" || network.security.includes("OWE")) {
-            run(`join ${network.ssid}`, ["nmcli", "device", "wifi", "connect", network.ssid])
+            if (network.uuid) {
+                run("disconnect", ["nmcli", "connection", "down", "uuid", network.uuid])
+            }
+        } else if (network.known && network.uuid) {
+            run(`join ${network.ssid}`, ["nmcli", "connection", "up", "uuid", network.uuid])
+        } else if (network.security === "" || network.security.includes("OWE")) {
+            run(`join ${network.ssid}`, ["nmcli", "device", "wifi", "connect", network.bssid])
         } else {
             error = ""
             pending = network.ssid
+            pendingBssid = network.bssid
         }
     }
 
@@ -137,9 +174,18 @@ Tile {
     Process {
         id: runner
         property string target
+        property string stdinPayload: ""
+        stdinEnabled: true
         stdout: StdioCollector {}
         stderr: StdioCollector {}
+        onRunningChanged: {
+            if (running && stdinPayload !== "") {
+                write(stdinPayload)
+                stdinPayload = ""
+            }
+        }
         onExited: exitCode => {
+            stdinPayload = ""
             if (exitCode !== 0) root.error = `couldn't ${target}`
             root.refresh(popover.visible)
         }
@@ -186,6 +232,7 @@ Tile {
         target: root
         onVisibleChanged: {
             root.pending = ""
+            root.pendingBssid = ""
             root.error = ""
             if (visible) root.refresh(true)
         }
@@ -226,7 +273,7 @@ Tile {
                 detail: (entry.modelData.active ? "connected · " : entry.modelData.known ? "saved · " : "") + `${entry.modelData.signal}%`
                 action: entry.modelData.known ? "forget" : ""
                 onClicked: root.tap(entry.modelData)
-                onActionClicked: root.run(`forget ${entry.modelData.ssid}`, ["nmcli", "connection", "delete", "id", entry.modelData.ssid])
+                onActionClicked: if (entry.modelData.uuid) root.run(`forget ${entry.modelData.ssid}`, ["nmcli", "connection", "delete", "uuid", entry.modelData.uuid])
             }
         }
 
@@ -261,7 +308,14 @@ Tile {
             FlatButton {
                 id: join
                 text: "join"
-                onClicked: root.run(`join ${root.pending}`, ["nmcli", "device", "wifi", "connect", root.pending, "password", password.text])
+                onClicked: {
+                    const pw = password.text
+                    password.text = ""
+                    // Pass the Wi-Fi passphrase via stdin (`--ask`) and target
+                    // the validated BSSID so secrets never appear in `/proc/<pid>/cmdline`
+                    // and attacker SSIDs cannot inject nmcli arguments.
+                    root.run(`join ${root.pending}`, ["nmcli", "--ask", "device", "wifi", "connect", root.pendingBssid], pw + "\n")
+                }
             }
         }
 

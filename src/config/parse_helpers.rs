@@ -137,6 +137,9 @@ where
 
 pub(super) fn parse_color(s: &str) -> Option<[u8; 4]> {
     let hex = s.strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -512,7 +515,7 @@ pub(super) fn parse_effects_config(raw: EffectsFileConfig, errors: &mut Warnings
         );
     }
     EffectsConfig {
-        blur_radius: raw.blur_radius.unwrap_or(5),
+        blur_radius: raw.blur_radius.unwrap_or(5).min(16),
         blur_strength: non_negative(
             raw.blur_strength.unwrap_or(1.5),
             "effects.blur_strength",

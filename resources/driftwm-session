@@ -7,7 +7,10 @@
 
 if [ -z "$_DRIFTWM_WRAPPER" ]; then
     export _DRIFTWM_WRAPPER=1
-    exec "$SHELL" -l -c "$0 $@"
+    case "$(basename -- "${SHELL:-/bin/sh}")" in
+        fish) exec "$SHELL" -l -c 'exec $argv' -- "$0" "$@" ;;
+        *)    exec "${SHELL:-/bin/sh}" -l -c 'exec "$@"' -- "$0" "$@" ;;
+    esac
 fi
 
 has_systemd=0

@@ -33,6 +33,10 @@ enum TiffColor {
 /// and past it an allocation that can abort the compositor before it draws.
 pub const MAX_WHOLE_LOD_DIM: u32 = 16384;
 
+/// Maximum number of TIFF tiles decoded in a single synchronous read so a
+/// crafted image with tiny (e.g. 1×1) tiles cannot freeze the main thread.
+const MAX_TILES_PER_READ: u32 = 4096;
+
 /// The level of `lods` to decode whole: the finest at most `preferred` px per
 /// side, else the coarsest, which has to be within [`MAX_WHOLE_LOD_DIM`].
 pub fn whole_lod(lods: &[LodMetadata], preferred: u32) -> Result<usize, String> {
@@ -112,33 +116,72 @@ impl TiffSource {
         let tiles_across = img_w.div_ceil(tile_w);
         let tiles_down = img_h.div_ceil(tile_h);
 
-        let start_tx = gx * n;
-        let start_ty = gy * n;
+        let start_tx = gx
+            .checked_mul(n)
+            .ok_or_else(|| format!("block ({gx},{gy}) n={n} overflows tile x index"))?;
+        let start_ty = gy
+            .checked_mul(n)
+            .ok_or_else(|| format!("block ({gx},{gy}) n={n} overflows tile y index"))?;
         if start_tx >= tiles_across || start_ty >= tiles_down {
             return Err(format!(
                 "block ({gx},{gy}) n={n} starts past tile grid at LOD {lod} \
                  ({tiles_across}×{tiles_down})"
             ));
         }
-        let end_tx = (start_tx + n).min(tiles_across);
-        let end_ty = (start_ty + n).min(tiles_down);
+        let end_tx = start_tx.saturating_add(n).min(tiles_across);
+        let end_ty = start_ty.saturating_add(n).min(tiles_down);
+        let tile_count = (end_tx - start_tx)
+            .checked_mul(end_ty - start_ty)
+            .ok_or_else(|| format!("tile count overflow at LOD {lod}"))?;
+        if tile_count > MAX_TILES_PER_READ {
+            return Err(format!(
+                "block tile count {tile_count} at LOD {lod} exceeds {MAX_TILES_PER_READ} cap"
+            ));
+        }
 
         // Block pixel dims: full tile_w/h for each interior tile, partial for
         // a right/bottom-edge tile that abuts the image boundary.
-        let block_w = (end_tx * tile_w).min(img_w) - start_tx * tile_w;
-        let block_h = (end_ty * tile_h).min(img_h) - start_ty * tile_h;
+        let start_px = start_tx
+            .checked_mul(tile_w)
+            .ok_or_else(|| format!("block x pixel origin overflow at LOD {lod}"))?;
+        let start_py = start_ty
+            .checked_mul(tile_h)
+            .ok_or_else(|| format!("block y pixel origin overflow at LOD {lod}"))?;
+        let end_px = end_tx.saturating_mul(tile_w).min(img_w);
+        let end_py = end_ty.saturating_mul(tile_h).min(img_h);
+        let block_w = end_px
+            .checked_sub(start_px)
+            .filter(|&w| w > 0)
+            .ok_or_else(|| format!("invalid block width at LOD {lod}"))?;
+        let block_h = end_py
+            .checked_sub(start_py)
+            .filter(|&h| h > 0)
+            .ok_or_else(|| format!("invalid block height at LOD {lod}"))?;
+        if block_w > MAX_WHOLE_LOD_DIM || block_h > MAX_WHOLE_LOD_DIM {
+            return Err(format!(
+                "decoded block {block_w}×{block_h} at LOD {lod} exceeds {MAX_WHOLE_LOD_DIM}px cap"
+            ));
+        }
 
         self.navigate_to_lod(lod)?;
 
         let bpp_raw = bytes_per_pixel(meta.color);
-        let stitched_row_stride = (block_w as usize) * 4;
-        let mut stitched = vec![0u8; (block_h as usize) * stitched_row_stride];
+        let stitched_row_stride = (block_w as usize)
+            .checked_mul(4)
+            .ok_or_else(|| format!("block row stride overflow at LOD {lod}"))?;
+        let stitched_bytes = (block_h as usize)
+            .checked_mul(stitched_row_stride)
+            .ok_or_else(|| format!("block buffer size overflow at LOD {lod}"))?;
+        let mut stitched = vec![0u8; stitched_bytes];
 
         for ty_off in 0..(end_ty - start_ty) {
             for tx_off in 0..(end_tx - start_tx) {
                 let cx = start_tx + tx_off;
                 let cy = start_ty + ty_off;
-                let tile_index = cy * tiles_across + cx;
+                let tile_index = cy
+                    .checked_mul(tiles_across)
+                    .and_then(|v| v.checked_add(cx))
+                    .ok_or_else(|| format!("tile index overflow ({cx},{cy}) at LOD {lod}"))?;
                 let chunk = self
                     .decoder
                     .read_chunk(tile_index)
@@ -151,7 +194,10 @@ impl TiffSource {
                 };
                 let actual_w = (img_w - cx * tile_w).min(tile_w);
                 let actual_h = (img_h - cy * tile_h).min(tile_h);
-                let expected = (actual_w as usize) * (actual_h as usize) * bpp_raw;
+                let expected = (actual_w as usize)
+                    .checked_mul(actual_h as usize)
+                    .and_then(|px| px.checked_mul(bpp_raw))
+                    .ok_or_else(|| format!("tile byte size overflow ({cx},{cy}) at LOD {lod}"))?;
                 if raw.len() != expected {
                     return Err(format!(
                         "tile ({cx},{cy}) at LOD {lod}: decoded {} bytes, expected {expected}",
@@ -193,18 +239,44 @@ impl TiffSource {
             .ok_or_else(|| format!("LOD {lod} out of range"))?;
         let (w, h) = meta.image_dims;
         let (tile_w, tile_h) = meta.tile_dims;
+        if w == 0 || h == 0 || tile_w == 0 || tile_h == 0 {
+            return Err(format!("LOD {lod} has zero image or tile dimensions"));
+        }
+        if w > MAX_WHOLE_LOD_DIM || h > MAX_WHOLE_LOD_DIM {
+            return Err(format!(
+                "LOD {lod} ({w}×{h}) exceeds {MAX_WHOLE_LOD_DIM}px cap"
+            ));
+        }
         let tiles_across = w.div_ceil(tile_w);
         let tiles_down = h.div_ceil(tile_h);
+        let total_tiles = tiles_across
+            .checked_mul(tiles_down)
+            .ok_or_else(|| format!("LOD {lod}: tile count overflow"))?;
+        if total_tiles > MAX_TILES_PER_READ {
+            return Err(format!(
+                "LOD {lod}: tile count {total_tiles} exceeds {MAX_TILES_PER_READ} cap"
+            ));
+        }
         let bpp = bytes_per_pixel(meta.color);
-        let row_stride = (w as usize) * bpp;
-        let mut full = vec![0u8; (h as usize) * row_stride];
+        let rgba_row_stride = (w as usize)
+            .checked_mul(4)
+            .ok_or_else(|| format!("LOD {lod}: row stride overflow"))?;
+        let rgba_bytes = (h as usize)
+            .checked_mul(rgba_row_stride)
+            .ok_or_else(|| format!("LOD {lod}: buffer size overflow"))?;
+        // Assemble directly in RGBA8 so RGB8 fallback LODs do not allocate
+        // both a 3-bpp buffer and a 4-bpp copy simultaneously.
+        let mut full = vec![0u8; rgba_bytes];
 
         self.navigate_to_lod(lod)?;
         let mut ok = 0u32;
         let mut failed = 0u32;
         for cy in 0..tiles_down {
             for cx in 0..tiles_across {
-                let tile_index = cy * tiles_across + cx;
+                let Some(tile_index) = cy.checked_mul(tiles_across).and_then(|v| v.checked_add(cx))
+                else {
+                    return Err(format!("LOD {lod}: tile index overflow ({cx},{cy})"));
+                };
                 let chunk = match self.decoder.read_chunk(tile_index) {
                     Ok(c) => c,
                     Err(e) => {
@@ -226,7 +298,12 @@ impl TiffSource {
                 };
                 let actual_w = (w - cx * tile_w).min(tile_w);
                 let actual_h = (h - cy * tile_h).min(tile_h);
-                let expected = (actual_w as usize) * (actual_h as usize) * bpp;
+                let Some(expected) = (actual_w as usize)
+                    .checked_mul(actual_h as usize)
+                    .and_then(|px| px.checked_mul(bpp))
+                else {
+                    return Err(format!("LOD {lod}: tile byte size overflow ({cx},{cy})"));
+                };
                 if raw.len() != expected {
                     tracing::warn!(
                         "LOD {lod} tile ({cx},{cy}): {} bytes, expected {expected}",
@@ -235,14 +312,15 @@ impl TiffSource {
                     failed += 1;
                     continue;
                 }
-                let tile_row = (actual_w as usize) * bpp;
+                let rgba = rgb_to_rgba8(raw, meta.color);
+                let tile_row = (actual_w as usize) * 4;
                 for row in 0..actual_h as usize {
                     let dst_y = (cy * tile_h) as usize + row;
                     let dst_x = (cx * tile_w) as usize;
-                    let dst_start = dst_y * row_stride + dst_x * bpp;
+                    let dst_start = dst_y * rgba_row_stride + dst_x * 4;
                     let src_start = row * tile_row;
                     full[dst_start..dst_start + tile_row]
-                        .copy_from_slice(&raw[src_start..src_start + tile_row]);
+                        .copy_from_slice(&rgba[src_start..src_start + tile_row]);
                 }
                 ok += 1;
             }
@@ -257,7 +335,7 @@ impl TiffSource {
             );
         }
         Ok(DecodedTile {
-            rgba: rgb_to_rgba8(full, meta.color),
+            rgba: full,
             width: w,
             height: h,
         })

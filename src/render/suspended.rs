@@ -51,8 +51,14 @@ pub(crate) fn ensure_label(
     } else {
         s.identity.display_name.clone()
     };
-    let font_px = (config.font_size as f32 * PT_TO_PX * scale as f32).max(1.0);
-    let avail = (body.w - 2 * LABEL_SIDE_PAD).max(1) * scale;
+    const MAX_LABEL_EXTENT: i32 = 4096;
+    let font_px = (config.font_size as f32 * PT_TO_PX * scale.max(1) as f32).clamp(1.0, 256.0);
+    let avail = body
+        .w
+        .saturating_sub(2 * LABEL_SIDE_PAD)
+        .max(1)
+        .saturating_mul(scale.max(1))
+        .min(MAX_LABEL_EXTENT);
     let (fitted, text_w) =
         driftwm::text::fit_text(&text, &config.font, font_px, config.font_weight, avail);
 
@@ -64,9 +70,18 @@ pub(crate) fn ensure_label(
         return;
     }
 
-    let buf_w = text_w;
-    let buf_h = (font_px * 1.5).ceil() as i32;
-    let mut pixels = vec![0u8; (buf_w * buf_h * 4) as usize];
+    let buf_w = text_w.min(MAX_LABEL_EXTENT);
+    let buf_h = ((font_px * 1.5).ceil() as i32).clamp(1, MAX_LABEL_EXTENT);
+    let Some(byte_len) = (buf_w as usize)
+        .checked_mul(buf_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        chrome.label = None;
+        chrome.label_rect = None;
+        chrome.label_key = Some(key);
+        return;
+    };
+    let mut pixels = vec![0u8; byte_len];
     driftwm::text::rasterize_into(
         &mut pixels,
         buf_w,

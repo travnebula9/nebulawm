@@ -39,15 +39,17 @@ pub struct GdkRGBA {
     pub alpha: f32,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Copy, Clone)]
 pub struct GtkTextIter {
-    _opaque: [u8; 80],
+    _opaque: [u64; 10],
 }
 
 impl Default for GtkTextIter {
     fn default() -> Self {
-        Self { _opaque: [0u8; 80] }
+        Self {
+            _opaque: [0u64; 10],
+        }
     }
 }
 
@@ -64,6 +66,7 @@ unsafe extern "C" {
         argc: c_int,
         argv: *mut *mut c_char,
     ) -> c_int;
+    pub fn g_object_ref(obj: *mut c_void) -> *mut c_void;
     pub fn g_object_unref(obj: *mut c_void);
 
     pub fn g_signal_connect_data(
@@ -73,7 +76,7 @@ unsafe extern "C" {
         data: *mut c_void,
         destroy_data: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
         connect_flags: c_int,
-    ) -> u64;
+    ) -> std::ffi::c_ulong;
 
     pub fn gtk_application_window_new(app: *mut GtkApplication) -> *mut GtkWidget;
     pub fn gtk_window_new() -> *mut GtkWidget;
@@ -157,6 +160,7 @@ unsafe extern "C" {
     pub fn gtk_entry_new() -> *mut GtkWidget;
     pub fn gtk_entry_set_placeholder_text(entry: *mut GtkWidget, text: *const c_char);
     pub fn gtk_search_entry_new() -> *mut GtkWidget;
+    pub fn gtk_search_entry_set_placeholder_text(entry: *mut GtkWidget, text: *const c_char);
     pub fn gtk_editable_get_text(editable: *mut GtkWidget) -> *const c_char;
     pub fn gtk_editable_set_text(editable: *mut GtkWidget, text: *const c_char);
 
@@ -199,6 +203,7 @@ unsafe extern "C" {
     pub fn gtk_widget_remove_css_class(widget: *mut GtkWidget, css_class: *const c_char);
     pub fn gtk_widget_set_size_request(widget: *mut GtkWidget, width: c_int, height: c_int);
     pub fn gtk_widget_set_visible(widget: *mut GtkWidget, visible: c_int);
+    pub fn gtk_widget_set_sensitive(widget: *mut GtkWidget, sensitive: c_int);
     pub fn gtk_widget_set_valign(widget: *mut GtkWidget, align: c_int);
     pub fn gtk_widget_set_halign(widget: *mut GtkWidget, align: c_int);
     pub fn gtk_widget_set_tooltip_text(widget: *mut GtkWidget, text: *const c_char);
@@ -222,6 +227,26 @@ unsafe extern "C" {
     pub fn gtk_color_dialog_button_new(dialog: *mut c_void) -> *mut GtkWidget;
     pub fn gtk_color_dialog_button_get_rgba(button: *mut GtkWidget) -> *const GdkRGBA;
     pub fn gtk_color_dialog_button_set_rgba(button: *mut GtkWidget, color: *const GdkRGBA);
+
+    pub fn gtk_file_dialog_new() -> *mut c_void;
+    pub fn gtk_file_dialog_set_title(dialog: *mut c_void, title: *const c_char);
+    pub fn gtk_file_dialog_open(
+        dialog: *mut c_void,
+        parent: *mut GtkWidget,
+        cancellable: *mut c_void,
+        callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)>,
+        user_data: *mut c_void,
+    );
+    pub fn gtk_file_dialog_open_finish(
+        dialog: *mut c_void,
+        result: *mut c_void,
+        error: *mut *mut c_void,
+    ) -> *mut c_void;
+    pub fn g_file_get_path(file: *mut c_void) -> *mut c_char;
+    pub fn g_error_free(error: *mut c_void);
+    pub fn g_cancellable_new() -> *mut c_void;
+    pub fn g_cancellable_cancel(cancellable: *mut c_void);
+    pub fn g_cancellable_is_cancelled(cancellable: *mut c_void) -> c_int;
 }
 
 pub unsafe fn parse_hex_to_rgba(hex: &str) -> GdkRGBA {
@@ -322,11 +347,74 @@ pub unsafe fn make_dropdown(items: &[&str], selected: usize) -> *mut GtkWidget {
     dd
 }
 
+struct FileDialogCallbackData {
+    cb: Box<dyn FnOnce(String)>,
+    cancellable: *mut c_void,
+}
+
+unsafe extern "C" fn trampoline_file_dialog_open(
+    source_object: *mut c_void,
+    result: *mut c_void,
+    user_data: *mut c_void,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let data = Box::from_raw(user_data as *mut FileDialogCallbackData);
+        let mut err: *mut c_void = ptr::null_mut();
+        let file = gtk_file_dialog_open_finish(source_object, result, &mut err);
+        if !err.is_null() {
+            g_error_free(err);
+        }
+        let cancelled =
+            !data.cancellable.is_null() && g_cancellable_is_cancelled(data.cancellable) != 0;
+        if !file.is_null() {
+            if !cancelled {
+                let raw_path = g_file_get_path(file);
+                if !raw_path.is_null() {
+                    let path = CStr::from_ptr(raw_path).to_string_lossy().into_owned();
+                    g_free(raw_path as *mut c_void);
+                    (data.cb)(path);
+                }
+            }
+            g_object_unref(file);
+        }
+        if !data.cancellable.is_null() {
+            g_object_unref(data.cancellable);
+        }
+    }));
+}
+
+pub unsafe fn open_file_dialog<F: FnOnce(String) + 'static>(
+    parent: *mut GtkWidget,
+    cancellable: *mut c_void,
+    title: &str,
+    on_selected: F,
+) {
+    let dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, cstr(title).as_ptr());
+    if !cancellable.is_null() {
+        g_object_ref(cancellable);
+    }
+    let boxed = Box::new(FileDialogCallbackData {
+        cb: Box::new(on_selected),
+        cancellable,
+    });
+    gtk_file_dialog_open(
+        dialog,
+        parent,
+        cancellable,
+        Some(trampoline_file_dialog_open),
+        Box::into_raw(boxed) as *mut c_void,
+    );
+    g_object_unref(dialog);
+}
+
 type VoidCallback = Box<dyn Fn(*mut GtkWidget)>;
 
 unsafe extern "C" fn trampoline_widget(widget: *mut GtkWidget, data: *mut c_void) {
-    let cb = &*(data as *const VoidCallback);
-    cb(widget);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = &*(data as *const VoidCallback);
+        cb(widget);
+    }));
 }
 
 unsafe extern "C" fn trampoline_notify(
@@ -334,12 +422,16 @@ unsafe extern "C" fn trampoline_notify(
     _pspec: *mut c_void,
     data: *mut c_void,
 ) {
-    let cb = &*(data as *const VoidCallback);
-    cb(widget);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = &*(data as *const VoidCallback);
+        cb(widget);
+    }));
 }
 
 unsafe extern "C" fn drop_void_callback(data: *mut c_void, _closure: *mut c_void) {
-    drop(Box::from_raw(data as *mut VoidCallback));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(Box::from_raw(data as *mut VoidCallback));
+    }));
 }
 
 pub unsafe fn connect_signal<F: Fn(*mut GtkWidget) + 'static>(
@@ -348,15 +440,18 @@ pub unsafe fn connect_signal<F: Fn(*mut GtkWidget) + 'static>(
     cb: F,
 ) {
     let sig = cstr(signal);
-    let boxed: Box<VoidCallback> = Box::new(Box::new(cb));
-    g_signal_connect_data(
+    let raw = Box::into_raw(Box::new(Box::new(cb) as VoidCallback));
+    let id = g_signal_connect_data(
         widget,
         sig.as_ptr(),
         trampoline_widget as *const c_void,
-        Box::into_raw(boxed) as *mut c_void,
+        raw as *mut c_void,
         Some(drop_void_callback),
         0,
     );
+    if id == 0 {
+        drop(Box::from_raw(raw));
+    }
 }
 
 pub unsafe fn connect_notify<F: Fn(*mut GtkWidget) + 'static>(
@@ -365,15 +460,18 @@ pub unsafe fn connect_notify<F: Fn(*mut GtkWidget) + 'static>(
     cb: F,
 ) {
     let sig = cstr(prop_signal);
-    let boxed: Box<VoidCallback> = Box::new(Box::new(cb));
-    g_signal_connect_data(
+    let raw = Box::into_raw(Box::new(Box::new(cb) as VoidCallback));
+    let id = g_signal_connect_data(
         widget,
         sig.as_ptr(),
         trampoline_notify as *const c_void,
-        Box::into_raw(boxed) as *mut c_void,
+        raw as *mut c_void,
         Some(drop_void_callback),
         0,
     );
+    if id == 0 {
+        drop(Box::from_raw(raw));
+    }
 }
 
 type KeyPressCallback = Box<dyn Fn(c_uint, c_uint, c_uint) -> bool>;
@@ -385,12 +483,17 @@ unsafe extern "C" fn trampoline_key_pressed(
     state: c_uint,
     data: *mut c_void,
 ) -> c_int {
-    let cb = &*(data as *const KeyPressCallback);
-    i32::from(cb(keyval, keycode, state))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = &*(data as *const KeyPressCallback);
+        i32::from(cb(keyval, keycode, state))
+    }))
+    .unwrap_or(0)
 }
 
 unsafe extern "C" fn drop_key_callback(data: *mut c_void, _closure: *mut c_void) {
-    drop(Box::from_raw(data as *mut KeyPressCallback));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(Box::from_raw(data as *mut KeyPressCallback));
+    }));
 }
 
 pub unsafe fn connect_key_pressed<F: Fn(c_uint, c_uint, c_uint) -> bool + 'static>(
@@ -399,15 +502,18 @@ pub unsafe fn connect_key_pressed<F: Fn(c_uint, c_uint, c_uint) -> bool + 'stati
 ) {
     let controller = gtk_event_controller_key_new();
     let sig = cstr("key-pressed");
-    let boxed: Box<KeyPressCallback> = Box::new(Box::new(cb));
-    g_signal_connect_data(
+    let raw = Box::into_raw(Box::new(Box::new(cb) as KeyPressCallback));
+    let id = g_signal_connect_data(
         controller,
         sig.as_ptr(),
         trampoline_key_pressed as *const c_void,
-        Box::into_raw(boxed) as *mut c_void,
+        raw as *mut c_void,
         Some(drop_key_callback),
         0,
     );
+    if id == 0 {
+        drop(Box::from_raw(raw));
+    }
     gtk_widget_add_controller(widget, controller);
 }
 
@@ -551,4 +657,15 @@ pub unsafe fn append_setting_row(
     gtk_box_append(row, control);
     gtk_box_append(card_vbox, row);
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GtkTextIter;
+
+    #[test]
+    fn gtk_text_iter_is_pointer_aligned_and_80_bytes() {
+        assert_eq!(std::mem::size_of::<GtkTextIter>(), 80);
+        assert!(std::mem::align_of::<GtkTextIter>() >= std::mem::align_of::<*const ()>());
+    }
 }

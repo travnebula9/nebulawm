@@ -377,6 +377,10 @@ impl DriftWm {
     /// Write viewport center + zoom to `$XDG_RUNTIME_DIR/driftwm/state` if changed.
     /// Atomic: writes to .tmp then renames.
     pub fn write_state_file_if_dirty(&mut self) {
+        // Do not stream or publish live window/title inventories while locked.
+        if self.session_lock.is_locked() {
+            return;
+        }
         // Subscribers get an event per rendered frame while something changes —
         // a client animating from snapshots (a minimap) can't work from the
         // file's ~10 Hz. Only the file write itself stays on the 100ms
@@ -542,11 +546,16 @@ impl DriftWm {
         let (cx, cy) = driftwm::canvas::viewport_center(self.camera(), z, vp);
 
         let Some(dir) = state_file_dir() else { return };
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            if builder.create(&dir).is_err() {
+                return;
+            }
         }
         let path = dir.join("state");
-        let tmp = dir.join("state.tmp");
+        let tmp = dir.join(format!("state.{}.tmp", std::process::id()));
         // no separate dirty field: layout_short follows the active XKB group, so the
         // layout-dirty check covers it (except two layouts sharing a display name).
         let layout_short = crate::ipc::active_layout_short(self);

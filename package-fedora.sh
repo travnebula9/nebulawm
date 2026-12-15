@@ -145,7 +145,7 @@ if [ "$MODE" = "uninstall" ]; then
     $SUDO rm -rf /usr/share/driftwm/wallpapers
     $SUDO rm -f /usr/local/lib64/libdisplay-info.so.3
     $SUDO ldconfig 2>/dev/null || true
-    rm -f "$TARGET_HOME/.local/bin/nebulawm" "$TARGET_HOME/.local/bin/nebulawm-session"
+    run_as_user rm -f -- "$TARGET_HOME/.local/bin/nebulawm" "$TARGET_HOME/.local/bin/nebulawm-session"
     echo "==> NebulaWM system files removed. (User config in $TARGET_HOME/.config/nebulawm was preserved.)"
     exit 0
 fi
@@ -273,7 +273,7 @@ if [ "$MODE" = "build" ]; then
     fi
 
     echo "==> Building NebulaWM from source (cargo build --release)..."
-    run_as_user bash -c "cd '$BUNDLE_DIR/source' && cargo build --release"
+    run_as_user bash -c 'cd -- "$1" && cargo build --release' _ "$BUNDLE_DIR/source"
     BUILT_BIN="$BUNDLE_DIR/source/target/release/nebulawm"
 fi
 
@@ -310,10 +310,10 @@ run_as_user mkdir -p "$USER_CFG"
 
 if [ "$INSTALL_CONFIG" -eq 1 ] && [ -f "$BUNDLE_DIR/user-config/config.toml" ]; then
     if [ -f "$USER_CFG/config.toml" ]; then
-        run_as_user cp -- "$USER_CFG/config.toml" "$USER_CFG/config.toml.${TS}.bak"
+        run_as_user install -m 600 -- "$USER_CFG/config.toml" "$USER_CFG/config.toml.${TS}.bak"
         echo "==> Backed up existing config to $USER_CFG/config.toml.${TS}.bak"
     fi
-    run_as_user install -Dm644 "$BUNDLE_DIR/user-config/config.toml" "$USER_CFG/config.toml"
+    run_as_user install -Dm600 "$BUNDLE_DIR/user-config/config.toml" "$USER_CFG/config.toml"
     if [ -f "$BUNDLE_DIR/user-config/README.md" ]; then
         run_as_user install -Dm644 "$BUNDLE_DIR/user-config/README.md" "$USER_CFG/README.md"
     fi

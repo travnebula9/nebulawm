@@ -472,7 +472,7 @@ mod tests {
         let wins = vec![ElementId(10), ElementId(20)];
         let placed = compute_monocle_layout(&wins, 100, 50, 0, 30, 1920, 1050, 12);
         assert_eq!(placed.len(), 2);
-        assert_eq!(placed[0], placed[1]. with_id(ElementId(10)));
+        assert_eq!(placed[0], placed[1].with_id(ElementId(10)));
         assert_eq!(placed[0].frame_x, 112);
         assert_eq!(placed[0].frame_y, 92);
         assert_eq!(placed[0].frame_w, 1896);

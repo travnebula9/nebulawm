@@ -100,11 +100,12 @@ impl WindowDecoration {
         config: &DecorationConfig,
     ) -> bool {
         let fonts_ready = driftwm::text::fonts_ready();
+        let clean_title = driftwm::text::sanitize_single_line(title);
         if width == self.width
             && focused == self.focused
             && pinned == self.pinned
             && scale == self.scale
-            && title == self.title
+            && clean_title.as_ref() == self.title
             && corner_radius == self.corner_radius
             && fonts_ready == self.fonts_ready
         {
@@ -117,7 +118,7 @@ impl WindowDecoration {
         self.corner_radius = corner_radius;
         self.fonts_ready = fonts_ready;
         self.title.clear();
-        self.title.push_str(title);
+        self.title.push_str(&clean_title);
         self.title_bar = render_title_bar(
             width,
             focused,
@@ -537,7 +538,13 @@ fn draw_line(
     }
 
     for py in min_y..=max_y {
+        if py < 0 {
+            continue;
+        }
         for px in min_x..=max_x {
+            if px < 0 || px >= stride {
+                continue;
+            }
             let t = ((px as f64 - x0 as f64) * dx + (py as f64 - y0 as f64) * dy) / (len * len);
             let t = t.clamp(0.0, 1.0);
             let proj_x = x0 as f64 + t * dx;

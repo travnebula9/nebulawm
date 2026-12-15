@@ -250,7 +250,13 @@ pub(super) struct BackgroundFileConfig {
     pub path: Option<String>,
     /// Optional image sampled by a `type = "shader"` background via `tex`.
     pub texture: Option<String>,
-    /// Mirror-fold a `type = "tile"` image so non-seamless edges tile cleanly.
+    /// Wallpaper fit mode: `"fill"` (default), `"fit"`, `"stretch"`, `"center"`, or `"tile"`.
+    pub wallpaper_mode: Option<String>,
+    /// Scale multiplier for tiled and centered image backgrounds (0.05–4.0, default 1.0).
+    pub wallpaper_scale: Option<f64>,
+    /// Solid fill color behind transparent image backgrounds and letterbox bars (`#RRGGBB`).
+    pub color: Option<String>,
+    /// Mirror-fold a tiled image so non-seamless edges tile cleanly.
     pub mirror_tile: Option<bool>,
     pub cache_shader: Option<bool>,
     pub transparent_shader: Option<bool>,
@@ -462,7 +468,9 @@ pub fn config_path() -> std::path::PathBuf {
     if let Some(path) = CONFIG_PATH_OVERRIDE.get() {
         return path.clone();
     }
-    if let Some(p) = std::env::var_os("NEBULAWM_CONFIG").or_else(|| std::env::var_os("DRIFTWM_CONFIG")) {
+    if let Some(p) =
+        std::env::var_os("NEBULAWM_CONFIG").or_else(|| std::env::var_os("DRIFTWM_CONFIG"))
+    {
         return expand_config_path(p);
     }
     let config_dir = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {

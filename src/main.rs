@@ -238,18 +238,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_string_lossy()
         .into_owned();
     tracing::info!("Listening on WAYLAND_DISPLAY={socket_name}");
-    unsafe { std::env::set_var("WAYLAND_DISPLAY", &socket_name) };
-    unsafe { std::env::set_var("XDG_SESSION_TYPE", "wayland") };
-    unsafe { std::env::set_var("XDG_CURRENT_DESKTOP", "nebulawm") };
-    // Toolkit env vars (MOZ_ENABLE_WAYLAND, QT_QPA_PLATFORM, ...) live in
-    // Config::load() with user [env] overrides taking precedence.
-    unsafe { std::env::set_var("XDG_SESSION_CLASS", "user") };
-    unsafe { std::env::set_var("XDG_SESSION_DESKTOP", "nebulawm") };
 
-    // Add WAYLAND_DISPLAY to child_env for autostart commands
-    data.config
-        .child_env
-        .insert("WAYLAND_DISPLAY".to_string(), socket_name.clone());
+    // Propagate session variables exclusively via `child_env` and explicit
+    // `Command::envs(...)` rather than mutating process `environ` after
+    // background threads (`warm_fonts`, `warm_desktop_entry_cache`, backend)
+    // have already been spawned.
+    let session_vars = [
+        ("WAYLAND_DISPLAY", socket_name.as_str()),
+        ("XDG_SESSION_TYPE", "wayland"),
+        ("XDG_CURRENT_DESKTOP", "nebulawm"),
+        ("XDG_SESSION_CLASS", "user"),
+        ("XDG_SESSION_DESKTOP", "nebulawm"),
+    ];
+    for (k, v) in session_vars {
+        data.config.child_env.insert(k.to_string(), v.to_string());
+    }
 
     // The IPC socket name derives from WAYLAND_DISPLAY, so start it now that the
     // wayland display is known — this lets `driftwm msg` auto-target this instance.
@@ -259,15 +262,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Export only session-level vars to systemd and D-Bus. Pass them through
-    // Command::env() rather than relying on process env — the policy is "don't
-    // touch process env at runtime", so the shell-out gets only what we hand it.
+    // Command::envs() rather than relying on process env — never mutate process
+    // env while background threads are running.
     {
-        let session_vars = [
-            ("WAYLAND_DISPLAY", socket_name.as_str()),
-            ("XDG_CURRENT_DESKTOP", "nebulawm"),
-            ("XDG_SESSION_TYPE", "wayland"),
-            ("XDG_SESSION_DESKTOP", "nebulawm"),
-        ];
+        use std::os::unix::process::CommandExt as _;
         let names = session_vars
             .iter()
             .map(|(k, _)| *k)
@@ -278,11 +276,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              hash dbus-update-activation-environment 2>/dev/null && \
              dbus-update-activation-environment {names}"
         );
-        match std::process::Command::new("/bin/sh")
-            .args(["-c", &cmd])
+        let mut proc = std::process::Command::new("/bin/sh");
+        proc.args(["-c", &cmd])
             .envs(session_vars.iter().copied())
-            .spawn()
-        {
+            .env_remove("NOTIFY_SOCKET");
+        // SAFETY: `prepare_child` makes only async-signal-safe calls.
+        unsafe {
+            proc.pre_exec(state::prepare_child);
+        }
+        match proc.spawn() {
             Ok(mut child) => {
                 if let Err(e) = child.wait() {
                     tracing::warn!("Error waiting for environment import: {e}");
@@ -294,8 +296,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // READY=1 lets graphical-session.target units (e.g. foot-server.socket
     // gated on ConditionEnvironment=WAYLAND_DISPLAY) evaluate post-export.
-    // unset_env=true so children don't inherit NOTIFY_SOCKET.
-    if let Err(e) = sd_notify::notify(true, &[sd_notify::NotifyState::Ready]) {
+    // Pass unset_env=false to avoid mutating `environ` while background threads
+    // are live; spawned children strip NOTIFY_SOCKET via `env_remove`.
+    if let Err(e) = sd_notify::notify(false, &[sd_notify::NotifyState::Ready]) {
         tracing::warn!("Failed to send READY=1 to systemd: {e}");
     }
 
@@ -420,9 +423,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Defer autostart so the event loop is running first — GTK/Qt apps (noctalia, swaync)
     // need Wayland event processing before they connect.
     let mut autostart = data.autostart.clone();
-    if data.config.noctalia_shell
-        && !autostart.iter().any(|cmd| cmd.contains("noctalia"))
-    {
+    if data.config.noctalia_shell && !autostart.iter().any(|cmd| cmd.contains("noctalia")) {
         autostart.insert(0, "noctalia".to_string());
     }
     if !autostart.is_empty() {

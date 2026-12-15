@@ -275,7 +275,10 @@ fn handle_key<D: VirtualKeyboardBindingHandler>(
         return false;
     };
     // Raw evdev keycode (wl_keyboard coding) → xkb keycode space.
-    let sym = keymap.state.key_get_one_sym(xkb::Keycode::new(key + 8));
+    let Some(xkb_code) = key.checked_add(8) else {
+        return false;
+    };
+    let sym = keymap.state.key_get_one_sym(xkb::Keycode::new(xkb_code));
     // The modifiers the client would be told, so a combo the compositor
     // consumes and one that reaches the client never disagree.
     let modifiers = keymap.mods;
@@ -575,7 +578,9 @@ where
         if let zwp_virtual_keyboard_manager_v1::Request::CreateVirtualKeyboard { seat, id } =
             request
         {
-            let seat = Seat::<D>::from_resource(&seat).unwrap();
+            let Some(seat) = Seat::<D>::from_resource(&seat) else {
+                return;
+            };
             let keyboard = data_init.init(id, VirtualKeyboardUserData { seat });
             state
                 .virtual_keyboard_bindings()

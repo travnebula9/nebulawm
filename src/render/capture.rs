@@ -1,4 +1,4 @@
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::{Buffer, Fourcc};
 use smithay::backend::renderer::element::RenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -67,6 +67,15 @@ pub fn render_screencopy(
     use driftwm::protocols::screencopy::ScreencopyBuffer;
     use smithay::backend::renderer::{ExportMem, Renderer};
 
+    // Never deliver screen captures while the session is locked (including the
+    // `Pending` transition window before lock surfaces finish presenting).
+    if state.session_lock.is_locked() {
+        state
+            .pending_screencopies
+            .retain(|sc| sc.output() != output);
+        return;
+    }
+
     let timestamp = crate::state::monotonic_now();
     let min_interval = capture_min_interval(state.config.backend.max_capture_fps);
     let capture_key = format!("sc:{}", output.name());
@@ -103,7 +112,10 @@ pub fn render_screencopy(
     let output_scale = output.current_scale().fractional_scale();
     let scale = Scale::from(output_scale);
     let transform = output.current_transform();
-    let output_mode_size = output.current_mode().unwrap().size;
+    let Some(output_mode) = output.current_mode() else {
+        return;
+    };
+    let output_mode_size = output_mode.size;
     // Same predicate `compose_frame` culled the canvas on, read from the same
     // unticked state, so the clear agrees with the elements it is clearing for.
     let opaque_clear = state.fullscreen_conceals_canvas(output);
@@ -415,6 +427,25 @@ pub fn render_capture_frames(
 ) {
     use smithay::backend::renderer::{ExportMem, Renderer};
 
+    if state.session_lock.is_locked() {
+        let mut i = 0;
+        while i < state.pending_captures.len() {
+            let matches = matches!(
+                &state.pending_captures[i].kind,
+                driftwm::protocols::image_copy_capture::PendingCaptureKind::Output(o) if o == output,
+            );
+            if matches {
+                let capture = state.pending_captures.swap_remove(i);
+                if capture.frame.is_alive() {
+                    capture.frame.failed(FailureReason::Unknown);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
+
     let timestamp = crate::state::monotonic_now();
     let min_interval = capture_min_interval(state.config.backend.max_capture_fps);
 
@@ -449,11 +480,22 @@ pub fn render_capture_frames(
     let output_scale = output.current_scale().fractional_scale();
     let scale = Scale::from(output_scale);
     let output_transform = output.current_transform();
-    let output_mode_size = output.current_mode().unwrap().size;
+    let Some(output_mode) = output.current_mode() else {
+        for capture in pending {
+            if capture.frame.is_alive() {
+                capture.frame.failed(FailureReason::Unknown);
+            }
+        }
+        return;
+    };
+    let output_mode_size = output_mode.size;
     let capture_key = format!("cap:{}", output.name());
     let opaque_clear = state.fullscreen_conceals_canvas(output);
 
     for capture in pending {
+        if !capture.frame.is_alive() {
+            continue;
+        }
         let paint_cursors = capture.paint_cursors;
         let use_elements: Vec<&OutputRenderElements> = if paint_cursors {
             elements.iter().collect()
@@ -482,37 +524,41 @@ pub fn render_capture_frames(
 
         // Try DMA-BUF first, fall back to SHM
         let outcome = if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&capture.buffer) {
-            let mut dmabuf = dmabuf.clone();
-            let cs = if use_persistent {
-                Some(get_capture_state(
-                    &mut state.render.capture_state,
-                    &capture_key,
+            if dmabuf.size() != (capture.buffer_size.w, capture.buffer_size.h).into() {
+                Err(FailureReason::BufferConstraints)
+            } else {
+                let mut dmabuf = dmabuf.clone();
+                let cs = if use_persistent {
+                    Some(get_capture_state(
+                        &mut state.render.capture_state,
+                        &capture_key,
+                        capture.buffer_size,
+                        scale,
+                        output_transform,
+                        paint_cursors,
+                        timestamp,
+                    ))
+                } else {
+                    None
+                };
+                match render_to_dmabuf(
+                    renderer,
+                    &mut dmabuf,
                     capture.buffer_size,
                     scale,
                     output_transform,
-                    paint_cursors,
-                    timestamp,
-                ))
-            } else {
-                None
-            };
-            match render_to_dmabuf(
-                renderer,
-                &mut dmabuf,
-                capture.buffer_size,
-                scale,
-                output_transform,
-                opaque_clear,
-                &use_elements,
-                cs,
-            ) {
-                Ok(sync) => renderer.wait(&sync).map_err(|e| {
-                    tracing::warn!("capture: dmabuf sync wait failed: {e:?}");
-                    FailureReason::Unknown
-                }),
-                Err(e) => {
-                    tracing::warn!("capture: dmabuf render failed: {e:?}");
-                    Err(FailureReason::Unknown)
+                    opaque_clear,
+                    &use_elements,
+                    cs,
+                ) {
+                    Ok(sync) => renderer.wait(&sync).map_err(|e| {
+                        tracing::warn!("capture: dmabuf sync wait failed: {e:?}");
+                        FailureReason::Unknown
+                    }),
+                    Err(e) => {
+                        tracing::warn!("capture: dmabuf render failed: {e:?}");
+                        Err(FailureReason::Unknown)
+                    }
                 }
             }
         } else {
@@ -602,6 +648,23 @@ pub fn render_toplevel_captures(state: &mut crate::state::DriftWm, renderer: &mu
 
     let timestamp = crate::state::monotonic_now();
     let min_interval = capture_min_interval(state.config.backend.max_capture_fps);
+
+    // Never expose unlocked window surface contents while the session is locked.
+    if state.session_lock.is_locked() {
+        let mut i = 0;
+        while i < state.pending_captures.len() {
+            if matches!(
+                &state.pending_captures[i].kind,
+                PendingCaptureKind::Toplevel(_)
+            ) {
+                let capture = state.pending_captures.swap_remove(i);
+                capture.frame.failed(FailureReason::Unknown);
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
 
     state
         .image_copy_capture_state
@@ -714,26 +777,30 @@ pub fn render_toplevel_captures(state: &mut crate::state::DriftWm, renderer: &mu
 
         // Try DMA-BUF first, fall back to SHM.
         let outcome = if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&capture.buffer) {
-            let mut dmabuf = dmabuf.clone();
-            match render_to_dmabuf(
-                renderer,
-                &mut dmabuf,
-                capture.buffer_size,
-                scale,
-                Transform::Normal,
-                // A window-relative buffer: nothing of the output it happens to
-                // sit on, fullscreen or not, is in it to leave holes.
-                false,
-                &elems_refs,
-                cs,
-            ) {
-                Ok(sync) => renderer.wait(&sync).map_err(|e| {
-                    tracing::warn!("toplevel capture: dmabuf sync wait failed: {e:?}");
-                    FailureReason::Unknown
-                }),
-                Err(e) => {
-                    tracing::warn!("toplevel capture: dmabuf render failed: {e:?}");
-                    Err(FailureReason::Unknown)
+            if dmabuf.size() != (capture.buffer_size.w, capture.buffer_size.h).into() {
+                Err(FailureReason::BufferConstraints)
+            } else {
+                let mut dmabuf = dmabuf.clone();
+                match render_to_dmabuf(
+                    renderer,
+                    &mut dmabuf,
+                    capture.buffer_size,
+                    scale,
+                    Transform::Normal,
+                    // A window-relative buffer: nothing of the output it happens to
+                    // sit on, fullscreen or not, is in it to leave holes.
+                    false,
+                    &elems_refs,
+                    cs,
+                ) {
+                    Ok(sync) => renderer.wait(&sync).map_err(|e| {
+                        tracing::warn!("toplevel capture: dmabuf sync wait failed: {e:?}");
+                        FailureReason::Unknown
+                    }),
+                    Err(e) => {
+                        tracing::warn!("toplevel capture: dmabuf render failed: {e:?}");
+                        Err(FailureReason::Unknown)
+                    }
                 }
             }
         } else {
@@ -807,26 +874,43 @@ fn copy_to_shm(
 ) -> Result<(), ShmCopyError> {
     use smithay::wayland::shm;
 
-    let row_len = size.w as usize * 4;
-    let rows = size.h as usize;
+    if size.w <= 0 || size.h <= 0 {
+        return Err(ShmCopyError::Constraints);
+    }
+    let width = usize::try_from(size.w).map_err(|_| ShmCopyError::Constraints)?;
+    let rows = usize::try_from(size.h).map_err(|_| ShmCopyError::Constraints)?;
+    let row_len = width.checked_mul(4).ok_or(ShmCopyError::Constraints)?;
+    let total_src = row_len.checked_mul(rows).ok_or(ShmCopyError::Access)?;
+    if pixels.len() < total_src {
+        return Err(ShmCopyError::Access);
+    }
     shm::with_buffer_contents_mut(buffer, |pool, pool_len, data| {
         if !formats.contains(&data.format)
             || data.width != size.w
             || data.height != size.h
-            || (data.stride as usize) < row_len
+            || data.offset < 0
+            || data.stride < 0
         {
             return Err(ShmCopyError::Constraints);
         }
-        let (offset, stride) = (data.offset as usize, data.stride as usize);
-        // smithay checks the buffer against its pool at creation, and pools
-        // only grow; checked again here because the writes below are raw.
-        let end = offset + stride * (rows - 1) + row_len;
-        if end > pool_len || pixels.len() < row_len * rows {
+        let offset = usize::try_from(data.offset).map_err(|_| ShmCopyError::Access)?;
+        let stride = usize::try_from(data.stride).map_err(|_| ShmCopyError::Constraints)?;
+        if stride < row_len {
+            return Err(ShmCopyError::Constraints);
+        }
+        // Checked arithmetic prevents wrapping past `pool_len` before the raw
+        // pointer copies below.
+        let end = stride
+            .checked_mul(rows - 1)
+            .and_then(|s| s.checked_add(offset))
+            .and_then(|s| s.checked_add(row_len))
+            .ok_or(ShmCopyError::Access)?;
+        if end > pool_len {
             return Err(ShmCopyError::Access);
         }
         for row in 0..rows {
-            // SAFETY: the source row lies inside `pixels` and the destination
-            // row inside the pool, both checked just above.
+            // SAFETY: `offset + row * stride + row_len <= end <= pool_len` and
+            // `(row + 1) * row_len <= total_src <= pixels.len()`, verified above.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr().add(row * row_len),

@@ -103,7 +103,11 @@ impl SeatHandler for DriftWm {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Self::KeyboardFocus>) {
         let dh = &self.display_handle;
-        let client = focused.and_then(|f| dh.get_client(f.0.id()).ok());
+        let client = if self.session_lock.is_locked() {
+            None
+        } else {
+            focused.and_then(|f| dh.get_client(f.0.id()).ok())
+        };
         set_data_device_focus(dh, seat, client.clone());
         set_primary_focus(dh, seat, client);
 
@@ -151,20 +155,57 @@ impl WaylandDndGrabHandler for DriftWm {
         serial: Serial,
         type_: dnd::GrabType,
     ) {
+        if self.session_lock.is_locked() {
+            source.cancel();
+            return;
+        }
         let dnd_icon = icon.map(|surface| crate::state::DndIcon {
             surface,
             offset: (0, 0).into(),
         });
         match type_ {
             dnd::GrabType::Pointer => {
-                let pointer = seat.get_pointer().unwrap();
-                let start_data = pointer.grab_start_data().unwrap();
+                let Some(pointer) = seat.get_pointer() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = pointer.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+                // Reject compositor grabs (focus is None) and cross-client icon spoofing.
+                let Some((ref focus, _)) = start_data.focus else {
+                    source.cancel();
+                    return;
+                };
+                if let Some(ref di) = dnd_icon
+                    && !focus.0.same_client_as(&di.surface.id())
+                {
+                    source.cancel();
+                    return;
+                }
                 let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
                 pointer.set_grab(self, grab, serial, Focus::Keep);
             }
             dnd::GrabType::Touch => {
-                let touch = seat.get_touch().unwrap();
-                let start_data = touch.grab_start_data().unwrap();
+                let Some(touch) = seat.get_touch() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = touch.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+                let Some((ref focus, _)) = start_data.focus else {
+                    source.cancel();
+                    return;
+                };
+                if let Some(ref di) = dnd_icon
+                    && !focus.0.same_client_as(&di.surface.id())
+                {
+                    source.cancel();
+                    return;
+                }
                 let grab = DnDGrab::new_touch(&self.display_handle, start_data, source, seat);
                 touch.set_grab(self, grab, serial);
             }
@@ -288,6 +329,9 @@ impl XdgActivationHandler for DriftWm {
     }
 
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        if self.session_lock.is_locked() {
+            return false;
+        }
         prune_activation_tokens(&mut self.xdg_activation_state);
         if data.serial.is_some() {
             let now = std::time::Instant::now();
@@ -303,6 +347,9 @@ impl XdgActivationHandler for DriftWm {
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let self_activation = token_data.surface.as_ref().is_some_and(|req_surface| {
             let req_client = self.display_handle.get_client(req_surface.id()).ok();
             let act_client = self.display_handle.get_client(surface.id()).ok();
@@ -479,7 +526,7 @@ impl KeyboardShortcutsInhibitHandler for DriftWm {
             .client()
             .as_ref()
             .map(crate::state::client_is_unrestricted)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if allowed {
             inhibitor.activate();
         }
@@ -771,6 +818,9 @@ impl ForeignToplevelHandler for DriftWm {
     }
 
     fn activate(&mut self, wl_surface: WlSurface) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let window = self.window_for_surface(&wl_surface);
         if let Some(window) = window {
             self.activate_window_output_local(&window);
@@ -778,6 +828,9 @@ impl ForeignToplevelHandler for DriftWm {
     }
 
     fn close(&mut self, wl_surface: WlSurface) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let window = self.window_for_surface(&wl_surface);
         if let Some(window) = window {
             // A taskbar close is explicit user intent to close for real — mark
@@ -789,6 +842,9 @@ impl ForeignToplevelHandler for DriftWm {
     }
 
     fn set_fullscreen(&mut self, wl_surface: WlSurface, wl_output: Option<WlOutput>) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let client_output = wl_output.and_then(|wo| smithay::output::Output::from_resource(&wo));
         if self.queues_geometry_request(&wl_surface) {
             self.pending_fullscreen.insert(wl_surface, client_output);
@@ -802,6 +858,9 @@ impl ForeignToplevelHandler for DriftWm {
     }
 
     fn unset_fullscreen(&mut self, wl_surface: WlSurface) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         self.pending_fullscreen.remove(&wl_surface);
         if let Some(output) = self.find_fullscreen_output_for_surface(&wl_surface) {
             self.exit_fullscreen_on(&output);
@@ -809,6 +868,9 @@ impl ForeignToplevelHandler for DriftWm {
     }
 
     fn set_maximized(&mut self, wl_surface: WlSurface) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         if self.queues_geometry_request(&wl_surface) {
             self.pending_fit.insert(wl_surface);
             return;
@@ -820,6 +882,9 @@ impl ForeignToplevelHandler for DriftWm {
     }
 
     fn unset_maximized(&mut self, wl_surface: WlSurface) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         self.pending_fit.remove(&wl_surface);
         let window = self.window_for_surface(&wl_surface);
         if let Some(window) = window {
@@ -849,6 +914,9 @@ impl ExtWorkspaceHandler for DriftWm {
     }
 
     fn workspace_activate(&mut self, name: String) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let lower = name.trim().to_ascii_lowercase();
         let mode_part = lower.split_once(':').map(|(_, m)| m).unwrap_or(&lower);
         if let Ok(target) = driftwm::layout::modes::LayoutModeTarget::parse(mode_part) {
@@ -864,6 +932,9 @@ impl ExtWorkspaceHandler for DriftWm {
     }
 
     fn workspace_create(&mut self, name: String) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         if name.is_empty() {
             tracing::info!("ext-workspace create_workspace: ignoring empty name");
             return;
@@ -877,6 +948,9 @@ impl ExtWorkspaceHandler for DriftWm {
     }
 
     fn workspace_remove(&mut self, name: String) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         if self.bookmarks.remove(&name).is_some() {
             self.session_store_mark_dirty();
             self.mark_all_dirty();
@@ -898,6 +972,13 @@ use driftwm::protocols::screencopy::{Screencopy, ScreencopyHandler, ScreencopyMa
 
 impl ScreencopyHandler for DriftWm {
     fn frame(&mut self, screencopy: Screencopy) {
+        const MAX_PENDING_SCREENCOPYS: usize = 64;
+        if self.session_lock.is_locked()
+            || self.pending_screencopies.len() >= MAX_PENDING_SCREENCOPYS
+        {
+            // Dropping `screencopy` sends `zwlr_screencopy_frame_v1.failed`.
+            return;
+        }
         // A plain `copy` (e.g. grim) wants the current frame now, so kick a
         // redraw: render_if_needed bails when redraws_needed is empty, and an
         // idle-system capture would otherwise stall until unrelated damage.
@@ -1035,6 +1116,14 @@ impl ImageCopyCaptureHandler for DriftWm {
 
     fn capture_frame(&mut self, capture: PendingCapture) {
         use driftwm::protocols::image_copy_capture::PendingCaptureKind;
+        const MAX_PENDING_CAPTURES: usize = 64;
+        self.pending_captures.retain(|c| c.frame.is_alive());
+        if self.session_lock.is_locked() || self.pending_captures.len() >= MAX_PENDING_CAPTURES {
+            capture.frame.failed(
+                smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Unknown,
+            );
+            return;
+        }
         // Kick a redraw so an idle-system capture is fulfilled promptly instead
         // of stalling until unrelated damage. Toplevel captures drain on any
         // output's render path, so the active output suffices.
@@ -1068,6 +1157,9 @@ impl OutputManagementHandler for DriftWm {
     }
 
     fn apply_output_config(&mut self, configs: Vec<RequestedHeadConfig>) -> bool {
+        if self.session_lock.is_locked() {
+            return false;
+        }
         let is_udev = matches!(self.backend, Some(crate::backend::Backend::Udev(_)));
 
         // Phase 1: validate everything and stage results. wlr-output-management
@@ -1132,6 +1224,15 @@ impl OutputManagementHandler for DriftWm {
             }
 
             let new_transform = cfg.transform;
+            if let Some(scale) = cfg.scale
+                && (!scale.is_finite() || !(0.25..=10.0).contains(&scale))
+            {
+                tracing::warn!(
+                    "Scale {scale} for '{}' out of bounds (expected 0.25..=10.0)",
+                    cfg.output_name
+                );
+                return false;
+            }
             let new_scale = cfg.scale.map(smithay::output::Scale::Fractional);
             let new_position = cfg.position.map(|(x, y)| (x, y).into());
 
@@ -1326,6 +1427,10 @@ impl SessionLockHandler for DriftWm {
         // Kill all transient input/animation state so nothing fires during lock
         self.gesture_state = None;
         self.held_action = None;
+        self.dnd_icon = None;
+        self.pointer_pen = None;
+        self.cancel_click_navigate();
+        self.cancel_pick();
         self.cursor.grab_cursor = false;
         // Pick mode makes decoration_cursor true over whole window bodies, so
         // locking while hovering a pick target would leave it set through the
@@ -1420,6 +1525,7 @@ impl SessionLockHandler for DriftWm {
         // Must run after the cursor fields above: this re-enters `cursor_image`,
         // which writes `cursor_status`.
         self.clear_seat_focus();
+        self.refresh_idle_inhibit();
         self.mark_all_dirty();
     }
 
@@ -1538,6 +1644,9 @@ impl GammaControlHandler for DriftWm {
         output: &smithay::output::Output,
         ramp: Option<Vec<u16>>,
     ) -> Option<()> {
+        if self.session_lock.is_locked() {
+            return None;
+        }
         self.udev_device.as_ref()?.set_gamma(output, ramp)
     }
 }

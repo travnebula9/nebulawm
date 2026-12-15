@@ -94,7 +94,8 @@ pub fn build_cursor_elements(
 
     // Drag-and-drop icon. `offset` is the accumulated `wl_surface.attach` delta
     // in the icon's logical pixels — apply it before scale-conversion to physical.
-    if let Some(ref icon) = state.dnd_icon
+    if !state.session_lock.is_locked()
+        && let Some(ref icon) = state.dnd_icon
         && icon.surface.alive()
     {
         let pos: Point<i32, Physical> = (

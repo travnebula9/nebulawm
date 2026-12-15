@@ -42,7 +42,7 @@ impl WlrLayerShellHandler for DriftWm {
         tracing::info!("New layer surface: {namespace}");
 
         // New surface arrived — clear loading cursor
-        if self.cursor.exec_cursor_deadline.take().is_some() {
+        if !self.session_lock.is_locked() && self.cursor.exec_cursor_deadline.take().is_some() {
             self.cursor.exec_cursor_show_at = None;
             self.cursor.cursor_status = CursorImageStatus::default_named();
         }

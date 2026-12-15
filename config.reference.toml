@@ -302,6 +302,19 @@
 # # path = "/usr/local/share/driftwm/wallpapers/textured/ripple.glsl"
 # # texture = "~/Pictures/Wallpapers/photo.jpg"
 
+# # Wallpaper sizing mode for `type = "wallpaper"`:
+# # "fill" (crop to fill screen), "fit" (show whole image centered within the
+# # usable area below bars/panels), "stretch" (fill ignoring aspect), "center"
+# # (native size centered within the usable area), or "tile" (repeat across
+# # screen aligned to the usable area without scrolling with the canvas).
+# wallpaper_mode = "fill"
+# # Scale multiplier (0.05–4.0) for tiled (`type = "tile"` or
+# # `wallpaper_mode = "tile"`) and centered (`wallpaper_mode = "center"`) images.
+# wallpaper_scale = 1.0
+# # Solid backdrop color behind transparent PNG wallpapers/tiles and in
+# # letterbox/pillarbox bars (`fit` and `center` modes).
+# color = "#000000"
+
 # # Tile mode: mirror the image in a 2×2 reflected block, so an image that
 # # isn't seamless tiles without seams. Gigapixel TIFFs aren't mirrored.
 # mirror_tile = false

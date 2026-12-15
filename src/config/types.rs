@@ -1388,11 +1388,36 @@ pub enum BackgroundKind {
     Default,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// How a `type = "wallpaper"` image is sized and positioned on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WallpaperMode {
+    /// Aspect-preserving cover crop filling the entire screen (no bars).
+    #[default]
+    Fill,
+    /// Aspect-preserving contain showing the entire image centered on screen.
+    Fit,
+    /// Stretch the image to the exact output dimensions.
+    Stretch,
+    /// Center the image at native size (scaled by `wallpaper_scale`).
+    Center,
+    /// Tile/repeat the image across the screen without scrolling with the canvas.
+    Tile,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct BackgroundConfig {
     pub kind: BackgroundKind,
-    /// Mirror-fold a `Tile` image so non-seamless edges meet a reflection,
-    /// hiding tile seams. No-op for non-tile backgrounds.
+    /// How `Wallpaper` images are fitted/tiled on screen. No-op for other types.
+    pub wallpaper_mode: WallpaperMode,
+    /// Scale multiplier for tiled (`type = "tile"` or `wallpaper_mode = "tile"`)
+    /// and centered (`wallpaper_mode = "center"`) backgrounds.
+    pub wallpaper_scale: f64,
+    /// Solid RGBA fill color drawn behind transparent wallpaper/tile PNGs and in
+    /// letterbox/pillarbox bars (`fit`/`center` modes). Keeps external
+    /// `WlrLayer::Background` surfaces from bleeding through.
+    pub color: [u8; 4],
+    /// Mirror-fold a tiled image so non-seamless edges meet a reflection,
+    /// hiding tile seams.
     pub mirror_tile: bool,
     /// Bake a static `u_camera`-only shader to chunked GPU textures and pan
     /// those, instead of recomputing the fragment shader every frame. No-op for
@@ -1402,7 +1427,7 @@ pub struct BackgroundConfig {
     /// whatever sits below (e.g. a wlr-layer-shell Background surface). Drops
     /// the fullscreen-opaque fast path and forces shaders onto the live render
     /// path, so `cache_shader` has no effect while this is on. No-op for image
-    /// backgrounds, which detect transparency from the image's own alpha.
+    /// backgrounds, which composite over `color`.
     pub transparent_shader: bool,
     /// Memory ceiling (MB) for the background chunk cache — covers both the
     /// shader-bake cache (`cache_shader`) and gigapixel-TIFF wallpapers. The
@@ -1413,6 +1438,22 @@ pub struct BackgroundConfig {
     /// the refresh rate, and between animation ticks the compositor reuses the
     /// composited result instead of re-evaluating the shader.
     pub animate_fps: u32,
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        Self {
+            kind: BackgroundKind::Default,
+            wallpaper_mode: WallpaperMode::Fill,
+            wallpaper_scale: 1.0,
+            color: [0, 0, 0, 255],
+            mirror_tile: false,
+            cache_shader: false,
+            transparent_shader: false,
+            cache_budget_mb: 128,
+            animate_fps: 0,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -237,10 +237,7 @@ pub fn parse_action(s: &str) -> Result<Action, String> {
             Ok(Action::CycleColumnWidth { backward })
         }
         "consume-or-expel" => {
-            let dir = parse_cardinal(
-                name,
-                arg.ok_or("consume-or-expel requires left or right")?,
-            )?;
+            let dir = parse_cardinal(name, arg.ok_or("consume-or-expel requires left or right")?)?;
             if !matches!(dir, Direction::Left | Direction::Right) {
                 return Err("consume-or-expel takes left or right".to_string());
             }

@@ -78,7 +78,7 @@ pub struct ModeData {
 pub struct OutputManagementState {
     display: DisplayHandle,
     serial: u32,
-    clients: HashMap<ClientId, ClientData>,
+    clients: HashMap<ZwlrOutputManagerV1, ClientData>,
     current_state: HashMap<String, OutputHeadState>,
 }
 
@@ -297,7 +297,7 @@ where
             send_new_head::<D>(display, client, &mut client_data, name, head_state);
         }
 
-        g_state.clients.insert(client.id(), client_data);
+        g_state.clients.insert(manager.clone(), client_data);
         manager.done(g_state.serial);
     }
 
@@ -321,8 +321,8 @@ where
 {
     fn request(
         state: &mut D,
-        client: &Client,
-        _manager: &ZwlrOutputManagerV1,
+        _client: &Client,
+        manager: &ZwlrOutputManagerV1,
         request: zwlr_output_manager_v1::Request,
         _data: &(),
         _display: &DisplayHandle,
@@ -332,7 +332,7 @@ where
             zwlr_output_manager_v1::Request::CreateConfiguration { id, serial } => {
                 let g_state = state.output_management_state();
                 let conf = data_init.init(id, serial);
-                if let Some(client_data) = g_state.clients.get_mut(&client.id()) {
+                if let Some(client_data) = g_state.clients.get_mut(manager) {
                     if serial != g_state.serial {
                         conf.cancelled();
                         client_data.confs.insert(conf, ConfigState::Finished);
@@ -345,7 +345,7 @@ where
             }
             zwlr_output_manager_v1::Request::Stop => {
                 let g_state = state.output_management_state();
-                if let Some(c) = g_state.clients.remove(&client.id()) {
+                if let Some(c) = g_state.clients.remove(manager) {
                     c.manager.finished();
                 }
             }
@@ -353,8 +353,8 @@ where
         }
     }
 
-    fn destroyed(state: &mut D, client: ClientId, _resource: &ZwlrOutputManagerV1, _data: &()) {
-        state.output_management_state().clients.remove(&client);
+    fn destroyed(state: &mut D, _client: ClientId, resource: &ZwlrOutputManagerV1, _data: &()) {
+        state.output_management_state().clients.remove(resource);
     }
 }
 
@@ -373,7 +373,7 @@ where
 {
     fn request(
         state: &mut D,
-        client: &Client,
+        _client: &Client,
         conf: &ZwlrOutputConfigurationV1,
         request: zwlr_output_configuration_v1::Request,
         serial: &u32,
@@ -385,8 +385,8 @@ where
 
         let new_config = g_state
             .clients
-            .get_mut(&client.id())
-            .and_then(|data| data.confs.get_mut(conf));
+            .values_mut()
+            .find_map(|data| data.confs.get_mut(conf));
 
         match request {
             zwlr_output_configuration_v1::Request::EnableHead { id, head } => {
@@ -521,17 +521,23 @@ where
                 // Test reply for mode changes is optimistic — the actual
                 // atomic-test commit happens in the backend, not here. Clients
                 // that need ground truth must observe state changes after Apply.
-                if heads.values().any(|cfg| !cfg.enabled) {
+                if heads.values().any(|cfg| {
+                    !cfg.enabled
+                        || cfg
+                            .scale
+                            .is_some_and(|s| !s.is_finite() || !(0.25..=10.0).contains(&s))
+                }) {
                     conf.failed();
                 } else {
                     conf.succeeded();
                 }
             }
             zwlr_output_configuration_v1::Request::Destroy => {
-                g_state
-                    .clients
-                    .get_mut(&client.id())
-                    .map(|d| d.confs.remove(conf));
+                for d in g_state.clients.values_mut() {
+                    if d.confs.remove(conf).is_some() {
+                        break;
+                    }
+                }
             }
             _ => unreachable!(),
         }
@@ -553,21 +559,22 @@ where
 {
     fn request(
         state: &mut D,
-        client: &Client,
+        _client: &Client,
         _conf_head: &ZwlrOutputConfigurationHeadV1,
         request: zwlr_output_configuration_head_v1::Request,
         data: &ConfigHeadData,
         _display: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
-        let g_state = state.output_management_state();
-        let Some(client_data) = g_state.clients.get_mut(&client.id()) else {
-            return;
-        };
         let ConfigHeadData::Ok(output_name, conf) = data else {
             return;
         };
-        let Some(conf_state) = client_data.confs.get_mut(conf) else {
+        let g_state = state.output_management_state();
+        let Some(conf_state) = g_state
+            .clients
+            .values_mut()
+            .find_map(|d| d.confs.get_mut(conf))
+        else {
             return;
         };
         let ConfigState::Ongoing(heads) = conf_state else {
@@ -579,7 +586,9 @@ where
 
         match request {
             zwlr_output_configuration_head_v1::Request::SetMode { mode } => {
-                if let Some(mode_data) = mode.data::<ModeData>() {
+                if let Some(mode_data) = mode.data::<ModeData>()
+                    && mode_data.output_name == *output_name
+                {
                     head_cfg.mode_index = Some(mode_data.mode_index);
                 }
             }
@@ -598,7 +607,9 @@ where
             } => {
                 head_cfg.transform = wl_to_transform(t);
             }
-            zwlr_output_configuration_head_v1::Request::SetScale { scale } if scale > 0.0 => {
+            zwlr_output_configuration_head_v1::Request::SetScale { scale }
+                if scale.is_finite() && (0.25..=10.0).contains(&scale) =>
+            {
                 head_cfg.scale = Some(scale);
             }
             zwlr_output_configuration_head_v1::Request::SetAdaptiveSync { .. } => {
@@ -637,9 +648,12 @@ where
         }
     }
 
-    fn destroyed(state: &mut D, client: ClientId, _resource: &ZwlrOutputHeadV1, data: &String) {
-        if let Some(c) = state.output_management_state().clients.get_mut(&client) {
-            c.heads.remove(data);
+    fn destroyed(state: &mut D, _client: ClientId, resource: &ZwlrOutputHeadV1, data: &String) {
+        for c in state.output_management_state().clients.values_mut() {
+            if c.heads.get(data).is_some_and(|(h, _)| h == resource) {
+                c.heads.remove(data);
+                break;
+            }
         }
     }
 }

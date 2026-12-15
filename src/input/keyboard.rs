@@ -41,6 +41,11 @@ impl DriftWm {
         // When session is locked, allow VT switching and media/brightness keys — forward everything else
         if self.session_lock.is_locked() {
             let keyboard = self.seat.get_keyboard().unwrap();
+            // Reject any mid-lock keyboard grab (e.g. zwp_input_method_v2.grab_keyboard)
+            // that is not an authorized lock-surface popup grab so passwords cannot be intercepted.
+            if keyboard.is_grabbed() && self.popup_grab.is_none() {
+                keyboard.unset_grab(self);
+            }
             let locked_action = keyboard.input(
                 self,
                 keycode,
@@ -59,6 +64,7 @@ impl DriftWm {
                             {
                                 tracing::warn!("Failed to switch to VT{vt}: {e}");
                             }
+                            return FilterResult::Intercept(None);
                         } else if matches!(
                             raw,
                             keysyms::KEY_XF86AudioRaiseVolume
@@ -80,9 +86,7 @@ impl DriftWm {
                     FilterResult::Forward
                 },
             );
-            if let Some(Some(driftwm::config::Action::Spawn(cmd) | driftwm::config::Action::Exec(cmd))) =
-                locked_action
-            {
+            if let Some(Some(driftwm::config::Action::Spawn(cmd))) = locked_action {
                 crate::state::spawn_command(&cmd, &self.config.child_env);
             }
             return;

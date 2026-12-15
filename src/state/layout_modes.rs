@@ -85,9 +85,7 @@ impl DriftWm {
         self.scrolling_columns.retain(|col| !col.windows.is_empty());
 
         // Find focused window's column index so new windows insert beside it (Niri behavior)
-        let focused_id = self
-            .focused_window()
-            .and_then(|w| self.stage.id_of(&w));
+        let focused_id = self.focused_window().and_then(|w| self.stage.id_of(&w));
 
         for (id, win) in eligible {
             let already_in_strip = self
@@ -170,7 +168,8 @@ impl DriftWm {
             self.drop_owed_recenter(&window);
             self.animate_window_geometry(&window, size, Some(pos));
             self.send_size_configure(&window, size);
-            self.stage.set_position(&StageWindow::Client(window.clone()), pos);
+            self.stage
+                .set_position(&StageWindow::Client(window.clone()), pos);
             self.stage.clear_fit(&window);
             self.stage.clear_fill(&window);
             self.refresh_stable_snap_rect(&StageWindow::Client(window));
@@ -602,16 +601,16 @@ impl DriftWm {
                 else {
                     return true;
                 };
-                let Some((ci, ri)) = self
-                    .scrolling_columns
-                    .iter()
-                    .enumerate()
-                    .find_map(|(ci, col)| {
-                        col.windows
-                            .iter()
-                            .position(|&id| id == focused_id)
-                            .map(|ri| (ci, ri))
-                    })
+                let Some((ci, ri)) =
+                    self.scrolling_columns
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ci, col)| {
+                            col.windows
+                                .iter()
+                                .position(|&id| id == focused_id)
+                                .map(|ri| (ci, ri))
+                        })
                 else {
                     return true;
                 };

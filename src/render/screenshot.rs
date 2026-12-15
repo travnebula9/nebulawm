@@ -46,8 +46,8 @@ pub fn capture_region_to_png(
     isolate: Option<&crate::state::StageWindow>,
     path: &Path,
 ) -> Result<Capture, String> {
-    if !(dpi_scale.is_finite() && dpi_scale > 0.0) {
-        return Err("scale must be a positive number".into());
+    if !(dpi_scale.is_finite() && dpi_scale >= 0.01) {
+        return Err("scale must be a finite number >= 0.01".into());
     }
     if region.size.w <= 0 || region.size.h <= 0 {
         return Err("capture region is empty".into());
@@ -140,24 +140,35 @@ pub fn capture_region_to_png(
 /// `path` is replaced instead of written through.
 fn write_png(img: &RgbaImage, path: &Path) -> Result<(), String> {
     use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     let name = path.file_name().ok_or("the path names no file")?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(
-        ".{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = path.with_file_name(tmp_name);
-
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
+    let mut attempts = 0u32;
+    let (file, tmp) = loop {
+        let mut rand_bytes = [0u8; 8];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let _ = std::io::Read::read_exact(&mut f, &mut rand_bytes);
+        }
+        let nonce = u64::from_ne_bytes(rand_bytes) ^ NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{}-{nonce:016x}.tmp", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => break (file, tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
     let mut writer = std::io::BufWriter::new(file);
     let written = img
         .write_to(&mut writer, image::ImageFormat::Png)

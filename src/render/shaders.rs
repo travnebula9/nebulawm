@@ -626,6 +626,10 @@ pub(super) const TILE_BG_UNIFORMS: &[UniformName<'static>] = &[
         name: Cow::Borrowed("u_output_size"),
         type_: UniformType::_2f,
     },
+    UniformName {
+        name: Cow::Borrowed("u_bg_color"),
+        type_: UniformType::_3f,
+    },
 ];
 
 pub(super) fn compile_tile_bg_shader(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
@@ -654,8 +658,23 @@ pub(super) fn compile_tile_bg_mirror_shader(renderer: &mut GlesRenderer) -> Opti
 
 const WALLPAPER_BG_SRC: &str = include_str!("../shaders/wallpaper_bg.glsl");
 
+pub(super) const WALLPAPER_BG_UNIFORMS: &[UniformName<'static>] = &[
+    UniformName {
+        name: Cow::Borrowed("u_uv_scale"),
+        type_: UniformType::_2f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_uv_offset"),
+        type_: UniformType::_2f,
+    },
+    UniformName {
+        name: Cow::Borrowed("u_bg_color"),
+        type_: UniformType::_3f,
+    },
+];
+
 pub(super) fn compile_wallpaper_bg_shader(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
-    match renderer.compile_custom_texture_shader(WALLPAPER_BG_SRC, &[]) {
+    match renderer.compile_custom_texture_shader(WALLPAPER_BG_SRC, WALLPAPER_BG_UNIFORMS) {
         Ok(shader) => Some(shader),
         Err(e) => {
             tracing::error!("Failed to compile wallpaper background shader: {e}");

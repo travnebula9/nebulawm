@@ -47,6 +47,23 @@ Default: `[]`
 
 Commands run at startup, each through sh -c.
 
+### `default_layout`
+
+Default: `"canvas"`
+
+Default window layout mode at startup:
+
+- `"canvas"` — infinite 2D floating plane with camera pan & zoom (DriftWM)
+- `"scrolling"` — horizontal scrolling strip of columns (Niri)
+- `"tiling"` — master-stack dynamic screen tiling (Hyprland / DWM)
+- `"monocle"` — full-viewport stacked deck (Hyprland Monocle)
+
+### `noctalia_shell`
+
+Default: `true`
+
+Automatically launch and integrate the Noctalia desktop shell (`noctalia`) on startup.
+
 A systemd session (driftwm-session or a display manager) also starts XDG autostart entries. To skip one, copy its .desktop file into ~/.config/autostart and add Hidden=true. To skip them all (needs root, and applies to every user and desktop on the machine):
 
 ```text
@@ -696,6 +713,24 @@ type = "shader"
 path = "/usr/local/share/driftwm/wallpapers/textured/ripple.glsl"
 texture = "~/Pictures/Wallpapers/photo.jpg"
 ```
+
+### `wallpaper_mode`
+
+Default: `"fill"`
+
+Wallpaper sizing mode for `type = "wallpaper"`: "fill" (crop to fill screen), "fit" (show whole image centered within the usable area below bars/panels), "stretch" (fill ignoring aspect), "center" (native size centered within the usable area), or "tile" (repeat across screen aligned to the usable area without scrolling with the canvas).
+
+### `wallpaper_scale`
+
+Default: `1.0`
+
+Scale multiplier (0.05–4.0) for tiled (`type = "tile"` or `wallpaper_mode = "tile"`) and centered (`wallpaper_mode = "center"`) images.
+
+### `color`
+
+Default: `"#000000"`
+
+Solid backdrop color behind transparent PNG wallpapers/tiles and in letterbox/pillarbox bars (`fit` and `center` modes).
 
 ### `mirror_tile`
 

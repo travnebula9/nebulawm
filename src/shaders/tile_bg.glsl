@@ -7,6 +7,7 @@ uniform float alpha;
 uniform vec2 u_camera;
 uniform vec2 u_tile_size;
 uniform vec2 u_output_size;
+uniform vec3 u_bg_color;
 
 void main() {
     vec2 screen_pixel = v_coords * u_output_size;
@@ -33,5 +34,6 @@ void main() {
     #ifdef NO_ALPHA
     color = vec4(color.rgb, 1.0);
     #endif
-    gl_FragColor = color * alpha;
+    vec3 rgb = mix(u_bg_color, color.rgb, color.a);
+    gl_FragColor = vec4(rgb, 1.0) * alpha;
 }

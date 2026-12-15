@@ -58,7 +58,11 @@ fn decompose(region: &RegionAttributes, output: &mut Vec<Rectangle<i32, Logical>
         region
             .rects
             .iter()
-            .flat_map(|(_, r)| [r.loc.y, r.loc.y + r.size.h]),
+            .filter(|(_, r)| r.size.w > 0 && r.size.h > 0)
+            .flat_map(|(_, r)| {
+                let y1 = i64::from(r.loc.y);
+                [y1, y1 + i64::from(r.size.h)]
+            }),
     );
 
     let mut ys = ys.into_iter();
@@ -66,19 +70,24 @@ fn decompose(region: &RegionAttributes, output: &mut Vec<Rectangle<i32, Logical>
         return;
     };
 
-    let mut spans = Vec::<(i32, i32)>::new();
+    let mut spans = Vec::<(i64, i64)>::new();
 
     for hi in ys {
         spans.clear();
 
         'region: for (kind, r) in &region.rects {
-            if hi <= r.loc.y || r.loc.y + r.size.h <= lo {
+            if r.size.w <= 0 || r.size.h <= 0 {
+                continue;
+            }
+            let ry1 = i64::from(r.loc.y);
+            let ry2 = ry1 + i64::from(r.size.h);
+            if hi <= ry1 || ry2 <= lo {
                 continue;
             }
 
-            let mut x1 = r.loc.x;
-            let mut x2 = r.loc.x + r.size.w;
-            if x1 == x2 {
+            let mut x1 = i64::from(r.loc.x);
+            let mut x2 = x1 + i64::from(r.size.w);
+            if x1 >= x2 {
                 continue;
             }
 
@@ -127,8 +136,15 @@ fn decompose(region: &RegionAttributes, output: &mut Vec<Rectangle<i32, Logical>
             }
         }
 
+        let side = |len: i64| i32::try_from(len).unwrap_or(i32::MAX);
         for (x1, x2) in spans.drain(..) {
-            output.push(Rectangle::from_extremities((x1, lo), (x2, hi)));
+            let loc_x = x1.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let loc_y = lo.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let w = side(x2 - x1);
+            let h = side(hi - lo);
+            if w > 0 && h > 0 {
+                output.push(Rectangle::new((loc_x, loc_y).into(), (w, h).into()));
+            }
         }
 
         lo = hi;
@@ -192,5 +208,19 @@ mod tests {
                 .collect(),
         };
         assert_eq!(rects_of(&region), []);
+    }
+
+    #[test]
+    fn decompose_handles_extreme_and_non_positive_coords_without_overflow() {
+        let region = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, rect(i32::MAX, i32::MAX, 100, 100)),
+                (RectangleKind::Add, rect(10, 10, -50, 20)),
+                (RectangleKind::Add, rect(10, 10, 20, 0)),
+                (RectangleKind::Add, rect(0, 0, 10, 10)),
+            ],
+        };
+        let out = rects_of(&region);
+        assert!(out.iter().all(|r| r.size.w > 0 && r.size.h > 0));
     }
 }

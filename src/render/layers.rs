@@ -363,10 +363,16 @@ pub(super) fn build_layer_elements(
                         Rectangle::from_size(screen_rect.size);
                     let mut out: Vec<Rectangle<i32, Physical>> = Vec::with_capacity(rects.len());
                     for r in rects.iter() {
+                        if r.size.w <= 0 || r.size.h <= 0 {
+                            continue;
+                        }
                         let x1 = (r.loc.x as f64 * output_scale).round() as i32;
                         let y1 = (r.loc.y as f64 * output_scale).round() as i32;
-                        let x2 = ((r.loc.x + r.size.w) as f64 * output_scale).round() as i32;
-                        let y2 = ((r.loc.y + r.size.h) as f64 * output_scale).round() as i32;
+                        let x2 = ((r.loc.x as f64 + r.size.w as f64) * output_scale).round() as i32;
+                        let y2 = ((r.loc.y as f64 + r.size.h as f64) * output_scale).round() as i32;
+                        if x2 <= x1 || y2 <= y1 {
+                            continue;
+                        }
                         let phys: Rectangle<i32, Physical> =
                             Rectangle::from_extremities((x1, y1), (x2, y2));
                         if let Some(clipped) = phys.intersection(win_bounds) {

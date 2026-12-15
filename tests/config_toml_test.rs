@@ -849,6 +849,54 @@ fn toml_background_new_form_wallpaper() {
         }
         other => panic!("expected BackgroundKind::Wallpaper, got {other:?}"),
     }
+    assert_eq!(
+        config.background.wallpaper_mode,
+        driftwm::config::WallpaperMode::Fill
+    );
+    assert_eq!(config.background.wallpaper_scale, 1.0);
+}
+
+#[test]
+fn toml_background_wallpaper_modes_and_scale() {
+    use driftwm::config::WallpaperMode;
+    for (raw, expected) in [
+        ("fill", WallpaperMode::Fill),
+        ("fit", WallpaperMode::Fit),
+        ("stretch", WallpaperMode::Stretch),
+        ("center", WallpaperMode::Center),
+        ("tile", WallpaperMode::Tile),
+    ] {
+        let toml = format!(
+            r#"
+            [background]
+            type = "wallpaper"
+            path = "~/Pictures/wp.png"
+            wallpaper_mode = "{raw}"
+            wallpaper_scale = 0.5
+            "#
+        );
+        let (config, warnings) = Config::from_toml_collect(&toml).unwrap();
+        assert!(
+            warnings.is_empty(),
+            "unexpected warnings for {raw}: {warnings:?}"
+        );
+        assert_eq!(config.background.wallpaper_mode, expected);
+        assert_eq!(config.background.wallpaper_scale, 0.5);
+    }
+
+    let (config, warnings) = Config::from_toml_collect(
+        r#"
+        [background]
+        type = "wallpaper"
+        path = "~/Pictures/wp.png"
+        wallpaper_mode = "bogus"
+        wallpaper_scale = 99.0
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.background.wallpaper_mode, WallpaperMode::Fill);
+    assert_eq!(config.background.wallpaper_scale, 4.0);
+    assert_eq!(warnings.len(), 2);
 }
 
 #[test]
@@ -1030,5 +1078,21 @@ fn toml_decoration_opacity_above_one_clamps_with_a_warning() {
     assert!(
         warnings.iter().any(|w| w.contains("decorations.opacity")),
         "an out-of-range opacity should clamp with a warning, got {warnings:?}"
+    );
+}
+
+#[test]
+fn toml_non_ascii_color_does_not_panic_and_blur_radius_clamps() {
+    let toml = r##"
+        [background]
+        color = "#€€"
+        [effects]
+        blur_radius = 9999
+    "##;
+    let (config, _warnings) = Config::from_toml_collect(toml).expect("must not panic");
+    assert!(
+        config.effects.blur_radius <= 16,
+        "blur_radius must be clamped, got {}",
+        config.effects.blur_radius
     );
 }

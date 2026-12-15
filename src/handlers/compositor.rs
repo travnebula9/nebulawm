@@ -75,8 +75,12 @@ impl CompositorHandler for DriftWm {
         }
         self.cleanup_surface_state(surface);
         // lock_surfaces is keyed by output — sweep values.
+        let lock_count = self.lock_surfaces.len();
         self.lock_surfaces
             .retain(|_, ls| ls.wl_surface() != surface);
+        if self.session_lock.is_locked() && self.lock_surfaces.len() < lock_count {
+            self.focus_lock_surface();
+        }
         self.stage
             .remove_from_history_matching(|w| w.wl_surface().as_deref() == Some(surface));
         self.reap_dead_fullscreen();
@@ -263,17 +267,25 @@ impl CompositorHandler for DriftWm {
                     else {
                         return;
                     };
-                    let r = corner_radius + 2;
-                    if bounds.size.w > 2 * r && bounds.size.h > 2 * r {
+                    let r = corner_radius.saturating_add(2);
+                    if r > 0
+                        && bounds.size.w > r.saturating_mul(2)
+                        && bounds.size.h > r.saturating_mul(2)
+                    {
                         let (x, y, w, h) =
                             (bounds.loc.x, bounds.loc.y, bounds.size.w, bounds.size.h);
-                        for corner in [
-                            Rectangle::new((x, y).into(), (r, r).into()),
-                            Rectangle::new((x + w - r, y).into(), (r, r).into()),
-                            Rectangle::new((x + w - r, y + h - r).into(), (r, r).into()),
-                            Rectangle::new((x, y + h - r).into(), (r, r).into()),
-                        ] {
-                            region.rects.push((RectangleKind::Subtract, corner));
+                        if let (Some(rx), Some(by)) = (
+                            x.checked_add(w).and_then(|v| v.checked_sub(r)),
+                            y.checked_add(h).and_then(|v| v.checked_sub(r)),
+                        ) {
+                            for corner in [
+                                Rectangle::new((x, y).into(), (r, r).into()),
+                                Rectangle::new((rx, y).into(), (r, r).into()),
+                                Rectangle::new((rx, by).into(), (r, r).into()),
+                                Rectangle::new((x, by).into(), (r, r).into()),
+                            ] {
+                                region.rects.push((RectangleKind::Subtract, corner));
+                            }
                         }
                     }
                 }
@@ -849,7 +861,8 @@ impl CompositorHandler for DriftWm {
                         // still waiting on a deferred adopt needs no term of its
                         // own: the primitives below refuse to pan, raise or
                         // focus one whatever route reaches them.
-                        if !is_widget
+                        if !self.session_lock.is_locked()
+                            && !is_widget
                             && !suppress_focus_on_open
                             && !is_fullscreen
                             && !place_in_background
@@ -873,7 +886,9 @@ impl CompositorHandler for DriftWm {
                         }
 
                         // Clear loading cursor on new window arrival.
-                        if self.cursor.exec_cursor_deadline.take().is_some() {
+                        if !self.session_lock.is_locked()
+                            && self.cursor.exec_cursor_deadline.take().is_some()
+                        {
                             self.cursor.exec_cursor_show_at = None;
                             self.cursor.cursor_status =
                                 smithay::input::pointer::CursorImageStatus::default_named();

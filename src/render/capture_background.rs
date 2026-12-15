@@ -21,9 +21,10 @@ use smithay::backend::renderer::gles::{
 };
 use smithay::utils::{Buffer, Logical, Point, Rectangle, Size};
 
-use driftwm::config::BackgroundKind;
+use driftwm::config::{BackgroundKind, WallpaperMode};
 
 use super::OutputRenderElements;
+use super::background::{bg_color_rgb, wallpaper_tile_uniforms, wallpaper_uv_uniforms};
 use super::elements::TileShaderElement;
 
 /// Largest dimension of the gigapixel-TIFF coarse LOD decoded for a capture.
@@ -45,6 +46,7 @@ pub(crate) enum CaptureBackground {
         tex_w: i32,
         tex_h: i32,
         tile_size: (f32, f32),
+        bg_color: (f32, f32, f32),
     },
     /// A screen-fixed wallpaper stretched across `dest` — the canvas footprint of
     /// the output the capture lands on. A region crops it (undistorted, as on
@@ -55,6 +57,7 @@ pub(crate) enum CaptureBackground {
         tex_w: i32,
         tex_h: i32,
         dest: Rectangle<i32, Logical>,
+        uniforms: Vec<Uniform<'static>>,
     },
     /// A user shader sampling a texture (`type = "shader"` with a `texture`).
     TexturedShader {
@@ -134,6 +137,7 @@ impl CaptureBackground {
                 tex_w,
                 tex_h,
                 tile_size,
+                bg_color,
             } => {
                 let area = Rectangle::from_size(tile_logical);
                 let elem = TileShaderElement::new(
@@ -148,6 +152,7 @@ impl CaptureBackground {
                         Uniform::new("u_camera", cam),
                         Uniform::new("u_tile_size", *tile_size),
                         Uniform::new("u_output_size", out_size),
+                        Uniform::new("u_bg_color", *bg_color),
                     ],
                     Kind::Unspecified,
                 );
@@ -189,6 +194,7 @@ impl CaptureBackground {
                 tex_w,
                 tex_h,
                 dest,
+                uniforms,
             } => {
                 // Place the element at `dest`'s origin in tile-local coords so
                 // v_coords [0,1] span the output footprint (the tile sees its
@@ -208,7 +214,7 @@ impl CaptureBackground {
                     area,
                     Some(vec![area]),
                     1.0,
-                    vec![],
+                    uniforms.clone(),
                     Kind::Unspecified,
                 );
                 vec![OutputRenderElements::WallpaperBg(elem)]
@@ -235,12 +241,18 @@ fn image_tile_bg(
         state.render.tile_shader.clone()?
     };
     let (texture, w, h) = load_texture(renderer, path)?;
+    let scale = state.config.background.wallpaper_scale.max(0.05);
+    let bg_color = bg_color_rgb(state.config.background.color);
     Some(CaptureBackground::Tile {
         shader,
         texture,
         tex_w: w,
         tex_h: h,
-        tile_size: (w as f32, h as f32),
+        tile_size: (
+            (w as f64 * scale).max(1.0) as f32,
+            (h as f64 * scale).max(1.0) as f32,
+        ),
+        bg_color,
     })
 }
 
@@ -250,25 +262,47 @@ fn wallpaper_bg(
     path: &str,
     region: Rectangle<i32, Logical>,
 ) -> Option<CaptureBackground> {
-    let shader = state.render.wallpaper_shader.clone()?;
-    let dest = wallpaper_dest(state, region)?;
+    let mode = state.config.background.wallpaper_mode;
+    let scale = state.config.background.wallpaper_scale;
+    let bg_color = bg_color_rgb(state.config.background.color);
+    let shader = match mode {
+        WallpaperMode::Tile => {
+            if state.config.background.mirror_tile {
+                state.render.tile_mirror_shader.clone()?
+            } else {
+                state.render.tile_shader.clone()?
+            }
+        }
+        _ => state.render.wallpaper_shader.clone()?,
+    };
+    let (dest, output_size, usable_area) = wallpaper_dest(state, region)?;
     let (texture, w, h) = load_texture(renderer, path)?;
+    let uniforms = match mode {
+        WallpaperMode::Tile => {
+            wallpaper_tile_uniforms(w, h, output_size, usable_area, scale, bg_color)
+        }
+        other => wallpaper_uv_uniforms(other, w, h, output_size, usable_area, scale, bg_color),
+    };
     Some(CaptureBackground::Wallpaper {
         shader,
         texture,
         tex_w: w,
         tex_h: h,
         dest,
+        uniforms,
     })
 }
 
-/// The wallpaper's canvas footprint: the viewport rect of the output the capture
-/// region sits on (wallpaper is screen-fixed and fills that output), falling back
-/// to the active output.
+/// The wallpaper's canvas footprint plus the output's logical size and usable
+/// area (excluding top bar / panel exclusive zones).
 fn wallpaper_dest(
     state: &crate::state::DriftWm,
     region: Rectangle<i32, Logical>,
-) -> Option<Rectangle<i32, Logical>> {
+) -> Option<(
+    Rectangle<i32, Logical>,
+    Size<i32, Logical>,
+    Rectangle<i32, Logical>,
+)> {
     let center = Point::<i32, Logical>::from((
         region.loc.x + region.size.w / 2,
         region.loc.y + region.size.h / 2,
@@ -279,7 +313,18 @@ fn wallpaper_dest(
         .find(|o| crate::state::output_viewport_rect(o).contains(center))
         .cloned()
         .or_else(|| state.active_output())?;
-    Some(crate::state::output_viewport_rect(&output))
+    let output_size = crate::state::output_logical_size(&output);
+    let usable = state.usable_area_on(&output);
+    let usable_area = if usable.size.w > 0 && usable.size.h > 0 {
+        usable
+    } else {
+        Rectangle::from_size(output_size)
+    };
+    Some((
+        crate::state::output_viewport_rect(&output),
+        output_size,
+        usable_area,
+    ))
 }
 
 fn textured_shader_bg(
@@ -287,7 +332,7 @@ fn textured_shader_bg(
     path: &str,
     texture_path: &str,
 ) -> Option<CaptureBackground> {
-    let src = std::fs::read_to_string(path).ok()?;
+    let src = super::background::read_shader_file(path).ok()?;
     let shader = super::shaders::compile_textured_bg_shader(renderer, &src).ok()?;
     let (texture, w, h) = load_texture(renderer, texture_path)?;
     Some(CaptureBackground::TexturedShader {
@@ -342,24 +387,26 @@ fn tiff_tile_bg(
         tex_w: block.width as i32,
         tex_h: block.height as i32,
         tile_size: (full_w as f32, full_h as f32),
+        bg_color: bg_color_rgb(state.config.background.color),
     })
 }
 
 fn load_texture(renderer: &mut GlesRenderer, path: &str) -> Option<(GlesTexture, i32, i32)> {
     use smithay::backend::renderer::ImportMem;
 
-    let img = image::open(path).ok()?.into_rgba8();
+    let img = super::background::decode_bounded_rgba(path).ok()?;
     let (w, h) = img.dimensions();
+    let (wi, hi) = (i32::try_from(w).ok()?, i32::try_from(h).ok()?);
     let raw = img.into_raw();
     let texture = renderer
         .import_memory(
             &raw,
             Fourcc::Abgr8888,
-            Size::<i32, Buffer>::from((w as i32, h as i32)),
+            Size::<i32, Buffer>::from((wi, hi)),
             false,
         )
         .ok()?;
-    Some((texture, w as i32, h as i32))
+    Some((texture, wi, hi))
 }
 
 fn is_tiff(path: &str) -> bool {

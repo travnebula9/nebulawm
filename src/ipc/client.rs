@@ -328,16 +328,15 @@ pub fn run(msg: &Msg, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     // A client launched inside a driftwm session inherits its WAYLAND_DISPLAY, so
     // the derived path targets that instance. DRIFTWM_SOCKET is an explicit
     // override (the server never reads it, so there's no nested-bind footgun).
-    let path = match std::env::var_os("NEBULAWM_SOCKET")
-        .or_else(|| std::env::var_os("DRIFTWM_SOCKET"))
-    {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let display = std::env::var("WAYLAND_DISPLAY")
-                .map_err(|_| "WAYLAND_DISPLAY is not set — are you in a nebulawm session?")?;
-            socket_path(&display)?
-        }
-    };
+    let path =
+        match std::env::var_os("NEBULAWM_SOCKET").or_else(|| std::env::var_os("DRIFTWM_SOCKET")) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let display = std::env::var("WAYLAND_DISPLAY")
+                    .map_err(|_| "WAYLAND_DISPLAY is not set — are you in a nebulawm session?")?;
+                socket_path(&display)?
+            }
+        };
 
     let mut stream = UnixStream::connect(&path)
         .map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
@@ -573,8 +572,15 @@ impl StdoutCapture {
             .filter(|dir| !dir.is_empty())
             .ok_or("XDG_RUNTIME_DIR is not set, so there is nowhere private to capture to")?;
         let dir = Path::new(&runtime).join("driftwm");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder
+                .create(&dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let _ = std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
         Self::reserve_in(&dir).map_err(|e| format!("cannot reserve a capture file: {e}"))
     }
 

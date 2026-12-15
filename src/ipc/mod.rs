@@ -26,11 +26,11 @@ use self::protocol::{
 
 /// Reject a command line longer than this (without a newline) — bounds the
 /// per-connection buffer against a client that never terminates a command.
-const MAX_COMMAND_SIZE: usize = 1 << 20;
+const MAX_COMMAND_SIZE: usize = 256 * 1024;
 
 /// Connections served at once. One past it is accepted and closed straight
 /// away, which also takes it off the level-triggered listener.
-const MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS: usize = 128;
 
 /// Cap how long the writes of one reply may block in all, so a stuck or
 /// trickling reader can't hang the loop. It starts once the reply is ready, so
@@ -90,7 +90,15 @@ impl IpcServer {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::remove_file(&socket_path).ok();
         if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.create(parent)?;
+            }
+            // Enforce owner-only permissions even if another code path created
+            // the directory first with default umask.
+            std::fs::set_permissions(parent, PermissionsExt::from_mode(0o700))?;
         }
 
         let listener = UnixListener::bind(&socket_path)?;
@@ -202,6 +210,9 @@ fn serve_connection(
     if !chunk[..n].contains(&b'\n') {
         return PostAction::Continue;
     }
+    // Share a single write deadline across all pipelined commands read in this
+    // turn so a trickling client cannot stall the main loop for N × WRITE_TIMEOUT.
+    let batch_deadline = Instant::now() + WRITE_TIMEOUT;
     while let Some(nl) = buffer.iter().position(|&b| b == b'\n') {
         let line: Vec<u8> = buffer.drain(..=nl).collect();
         // A half-written pushed event must be flushed before any
@@ -212,9 +223,18 @@ fn serve_connection(
         let written = match serde_json::from_slice::<Request>(&line[..nl]) {
             // Needs the raw stream to register a push channel, so it's
             // handled here rather than through the stream-less dispatch.
-            Ok(Request::Subscribe) => subscribe(stream, state),
-            Ok(request) => write_reply(stream, &dispatch(request, state)),
-            Err(e) => write_reply(stream, &Err(format!("invalid request: {e}"))),
+            Ok(Request::Subscribe) if state.session_lock.is_locked() => write_reply_by(
+                stream,
+                &Err("session is locked".to_string()),
+                batch_deadline,
+            ),
+            Ok(Request::Subscribe) => subscribe(stream, state, batch_deadline),
+            Ok(request) => write_reply_by(stream, &dispatch(request, state), batch_deadline),
+            Err(e) => write_reply_by(
+                stream,
+                &Err(format!("invalid request: {e}")),
+                batch_deadline,
+            ),
         };
         if written.is_err() {
             return disconnect(stream, state);
@@ -256,6 +276,10 @@ fn flush_pending_events(stream: &UnixStream, state: &mut DriftWm) -> std::io::Re
 }
 
 pub(crate) fn dispatch(request: Request, state: &mut DriftWm) -> Reply {
+    if state.session_lock.is_locked() && !allowed_while_locked(&request) {
+        return Err("session is locked".to_string());
+    }
+
     // The animated setters (Camera/Zoom) only stash a target — they don't
     // self-schedule a frame — so every state-changing command needs the kick.
     // Pure queries don't, and shouldn't force a redraw.
@@ -289,6 +313,12 @@ pub(crate) fn dispatch(request: Request, state: &mut DriftWm) -> Reply {
             path,
         } => cmd_screenshot(&target, scale, &path, state),
     }
+}
+
+/// IPC commands safe to serve while the session is locked: read-only
+/// cursor position (already lock-aware) and active keyboard layout indicator.
+fn allowed_while_locked(request: &Request) -> bool {
+    matches!(request, Request::Cursor | Request::Layout { .. })
 }
 
 fn is_mutating(request: &Request) -> bool {
@@ -1104,11 +1134,18 @@ pub(crate) fn resolve_screenshot_region(
             // Frame the windows with `fit_padding` canvas units of margin.
             // `fit_padding` is defined as screen px at the fit zoom; applied in
             // canvas units it equals that px count only at `--scale 1`.
-            let pad = state.config.zoom_fit_padding.max(0.0).round() as i32;
+            let pad = state.config.zoom_fit_padding.clamp(0.0, 10_000.0).round() as i32;
+            let double_pad = pad.saturating_mul(2);
             Ok((
                 Rectangle::new(
-                    Point::<i32, Logical>::from((rect.loc.x - pad, rect.loc.y - pad)),
-                    Size::<i32, Logical>::from((rect.size.w + 2 * pad, rect.size.h + 2 * pad)),
+                    Point::<i32, Logical>::from((
+                        rect.loc.x.saturating_sub(pad),
+                        rect.loc.y.saturating_sub(pad),
+                    )),
+                    Size::<i32, Logical>::from((
+                        rect.size.w.saturating_add(double_pad),
+                        rect.size.h.saturating_add(double_pad),
+                    )),
                 ),
                 None,
             ))
@@ -1241,11 +1278,11 @@ fn union_rect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> Rectang
     Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into())
 }
 
-/// Serialize and send a reply over `stream`, within [`WRITE_TIMEOUT`].
-fn write_reply(stream: &UnixStream, reply: &Reply) -> std::io::Result<()> {
+/// Serialize and send a reply over `stream`, within `deadline`.
+fn write_reply_by(stream: &UnixStream, reply: &Reply, deadline: Instant) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(reply)?;
     bytes.push(b'\n');
-    write_line(stream, &bytes, Instant::now() + WRITE_TIMEOUT)
+    write_line(stream, &bytes, deadline)
 }
 
 /// Send a pre-serialized line on the request/reply path, waiting out a full
@@ -1306,21 +1343,24 @@ pub struct Subscriber {
 /// future pushes. A repeat on an already-subscribed connection just re-sends the
 /// snapshot (deduped by the serving stream's fd). A failed `try_clone` replies
 /// `Err` and registers nothing.
-fn subscribe(stream: &UnixStream, state: &mut DriftWm) -> std::io::Result<()> {
+fn subscribe(stream: &UnixStream, state: &mut DriftWm, deadline: Instant) -> std::io::Result<()> {
+    if state.session_lock.is_locked() {
+        return write_reply_by(stream, &Err("session is locked".to_string()), deadline);
+    }
     // Clone the write half before acking, so a clone failure surfaces as an
     // error reply rather than a silently half-registered subscriber.
     let clone = match stream.try_clone() {
         Ok(c) => c,
         Err(e) => {
-            return write_reply(stream, &Err(format!("cannot subscribe: {e}")));
+            return write_reply_by(stream, &Err(format!("cannot subscribe: {e}")), deadline);
         }
     };
-    write_reply(stream, &Ok(Response::Ok))?;
+    write_reply_by(stream, &Ok(Response::Ok), deadline)?;
     // The initial snapshot may block (bounded): the client just asked for it,
     // so it's reading — same guarantee a `state` reply gets.
     let mut bytes = serde_json::to_vec(&Event::State(state_info(state)))?;
     bytes.push(b'\n');
-    write_line(stream, &bytes, Instant::now() + WRITE_TIMEOUT)?;
+    write_line(stream, &bytes, deadline)?;
     let fd = stream.as_raw_fd();
     if !state.ipc_subscribers.iter().any(|s| s.fd == fd) {
         state.ipc_subscribers.push(Subscriber {
@@ -1338,7 +1378,7 @@ fn subscribe(stream: &UnixStream, state: &mut DriftWm) -> std::io::Result<()> {
 /// previous event gets this one queued (superseding any older queued event)
 /// and converges once its socket drains.
 pub(crate) fn broadcast_state_event(state: &mut DriftWm) {
-    if state.ipc_subscribers.is_empty() {
+    if state.ipc_subscribers.is_empty() || state.session_lock.is_locked() {
         return;
     }
     let Ok(mut bytes) = serde_json::to_vec(&Event::State(state_info(state))) else {

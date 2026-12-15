@@ -616,3 +616,288 @@ fn a_canvas_capture_beside_a_client_side_window_includes_its_shadow() {
 
     gl::uninstall(&mut f);
 }
+
+#[test]
+#[ignore = "needs Mesa surfaceless EGL; run with --include-ignored"]
+fn wallpaper_fit_and_tile_modes_render_expected_pixels() {
+    let _gl = gl::lock();
+    let Some(renderer) = gl::surfaceless_renderer("wallpaper fit and tile") else {
+        return;
+    };
+
+    let temp = TempDir::new();
+    let wp_path = temp.path().join("pattern.png");
+    // 200x200 image: left half pure red, right half pure blue.
+    let mut wp = RgbaImage::new(200, 200);
+    for y in 0..200 {
+        for x in 0..200 {
+            let color = if x < 100 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            };
+            wp.put_pixel(x, y, color);
+        }
+    }
+    wp.save(&wp_path).expect("save test wallpaper");
+
+    let render_mode = |mode: &str, scale: f64| -> Vec<u8> {
+        let toml = format!(
+            "[background]\n\
+             type = \"wallpaper\"\n\
+             path = \"{}\"\n\
+             wallpaper_mode = \"{mode}\"\n\
+             wallpaper_scale = {scale}\n",
+            wp_path.display()
+        );
+        let mut f = Fixture::with_config(super::config(&toml));
+        let output = f.add_output(1, (800, 400));
+        let r = gl::surfaceless_renderer("wallpaper mode render").expect("EGL available");
+        gl::install(&mut f, r);
+        let mut backend = f.state().backend.take().expect("renderer installed");
+        let rgba = {
+            let ren = backend.renderer();
+            let elements = crate::render::compose_frame(f.state(), ren, &output, Vec::new());
+            let refs: Vec<&crate::render::OutputRenderElements> = elements.iter().collect();
+            crate::render::render_elements_to_rgba(
+                ren,
+                Size::<i32, Physical>::from((800, 400)),
+                Scale::from(1.0),
+                &refs,
+            )
+            .expect("render wallpaper frame")
+        };
+        f.state().backend = Some(backend);
+        let name = output.name();
+        f.state().render.remove_output(&name);
+        gl::uninstall(&mut f);
+        rgba
+    };
+    drop(renderer);
+
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 800 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // Fit: 200x200 image inside 800x400 -> 400x400 centered at x=[200..600].
+    let fit = render_mode("fit", 1.0);
+    assert_eq!(px(&fit, 50, 200), [0, 0, 0, 255], "left pillarbox is black");
+    assert_eq!(
+        px(&fit, 300, 200),
+        [255, 0, 0, 255],
+        "left half of image is red"
+    );
+    assert_eq!(
+        px(&fit, 500, 200),
+        [0, 0, 255, 255],
+        "right half of image is blue"
+    );
+    assert_eq!(
+        px(&fit, 750, 200),
+        [0, 0, 0, 255],
+        "right pillarbox is black"
+    );
+
+    // Stretch: fills full width -> red for x=[0..400], blue for x=[400..800].
+    let stretch = render_mode("stretch", 1.0);
+    assert_eq!(px(&stretch, 50, 200), [255, 0, 0, 255]);
+    assert_eq!(px(&stretch, 750, 200), [0, 0, 255, 255]);
+
+    // Tile at scale 0.5 -> 100x100 tiles: red in [0..50], blue in [50..100], red in [100..150].
+    let tile = render_mode("tile", 0.5);
+    assert_eq!(
+        px(&tile, 25, 200),
+        [255, 0, 0, 255],
+        "tile 0 left half is red"
+    );
+    assert_eq!(
+        px(&tile, 75, 200),
+        [0, 0, 255, 255],
+        "tile 0 right half is blue"
+    );
+    assert_eq!(
+        px(&tile, 125, 200),
+        [255, 0, 0, 255],
+        "tile 1 left half repeats red"
+    );
+    assert_eq!(
+        px(&tile, 175, 200),
+        [0, 0, 255, 255],
+        "tile 1 right half repeats blue"
+    );
+
+    // Fit with a 100px top bar on 800x400 -> usable area (0, 100, 800, 300).
+    // 200x200 image fits as 300x300 centered at x=[250..550], y=[100..400].
+    let toml = format!(
+        "[background]\n\
+         type = \"wallpaper\"\n\
+         path = \"{}\"\n\
+         wallpaper_mode = \"fit\"\n",
+        wp_path.display()
+    );
+    let mut f = Fixture::with_config(super::config(&toml));
+    let output = f.add_output(1, (800, 400));
+    let r = gl::surfaceless_renderer("wallpaper fit top bar").expect("EGL available");
+    gl::install(&mut f, r);
+    let cid = f.add_client();
+    super::map_top_panel(&mut f, cid, 100);
+    assert_eq!(
+        f.state().usable_area_on(&output),
+        smithay::utils::Rectangle::new((0, 100).into(), (800, 300).into())
+    );
+    let mut backend = f.state().backend.take().expect("renderer installed");
+    let fit_with_bar = {
+        let ren = backend.renderer();
+        let name = output.name();
+        crate::render::init_background(f.state(), ren, (800, 400).into(), &name);
+        crate::render::update_background_element(
+            f.state(),
+            &output,
+            (0.0, 0.0).into(),
+            1.0,
+            (f64::NAN, f64::NAN).into(),
+            f64::NAN,
+        );
+        let bg = f
+            .state()
+            .render
+            .cached_bg
+            .get(&name)
+            .and_then(|b| b.render_element(1.0))
+            .expect("wallpaper element");
+        let refs = [&bg];
+        crate::render::render_elements_to_rgba(
+            ren,
+            Size::<i32, Physical>::from((800, 400)),
+            Scale::from(1.0),
+            &refs,
+        )
+        .expect("render wallpaper below top bar")
+    };
+    f.state().backend = Some(backend);
+    let name = output.name();
+    f.state().render.remove_output(&name);
+    gl::uninstall(&mut f);
+
+    assert_eq!(
+        px(&fit_with_bar, 400, 50),
+        [0, 0, 0, 255],
+        "behind top bar is black"
+    );
+    assert_eq!(
+        px(&fit_with_bar, 200, 250),
+        [0, 0, 0, 255],
+        "left pillarbox is black"
+    );
+    assert_eq!(
+        px(&fit_with_bar, 300, 120),
+        [255, 0, 0, 255],
+        "below top bar left half is red"
+    );
+    assert_eq!(
+        px(&fit_with_bar, 500, 380),
+        [0, 0, 255, 255],
+        "near bottom right half is blue"
+    );
+    assert_eq!(
+        px(&fit_with_bar, 600, 250),
+        [0, 0, 0, 255],
+        "right pillarbox is black"
+    );
+
+    // Transparent PNG wallpaper composites over `[background] color` and stays
+    // opaque so an external WlrLayer::Background surface (like Noctalia's
+    // default wallpaper) never bleeds through.
+    let alpha_path = temp.path().join("transparent_logo.png");
+    let mut alpha_wp = RgbaImage::new(200, 200);
+    for y in 0..200 {
+        for x in 0..200 {
+            let color = if (50..150).contains(&x) && (50..150).contains(&y) {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            };
+            alpha_wp.put_pixel(x, y, color);
+        }
+    }
+    alpha_wp.save(&alpha_path).expect("save alpha wallpaper");
+
+    let alpha_toml = format!(
+        "[background]\n\
+         type = \"wallpaper\"\n\
+         path = \"{}\"\n\
+         wallpaper_mode = \"fit\"\n\
+         color = \"#102030\"\n",
+        alpha_path.display()
+    );
+    let mut f = Fixture::with_config(super::config(&alpha_toml));
+    let output = f.add_output(1, (800, 400));
+    let r = gl::surfaceless_renderer("transparent png wallpaper").expect("EGL available");
+    gl::install(&mut f, r);
+    // Map a bright-green WlrLayer::Background surface underneath (simulating Noctalia).
+    let cid = f.add_client();
+    {
+        use wayland_protocols_wlr::layer_shell::v1::client::{
+            zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+        };
+        let created = f.client(cid).create_layer(
+            None,
+            zwlr_layer_shell_v1::Layer::Background,
+            "noctalia-wallpaper",
+        );
+        let surf = created.surface.clone();
+        created.set_configure_props(super::client::LayerConfigureProps {
+            size: Some((800, 400)),
+            anchor: Some(
+                zwlr_layer_surface_v1::Anchor::Top
+                    | zwlr_layer_surface_v1::Anchor::Bottom
+                    | zwlr_layer_surface_v1::Anchor::Left
+                    | zwlr_layer_surface_v1::Anchor::Right,
+            ),
+            ..Default::default()
+        });
+        created.commit();
+        f.roundtrip(cid);
+        let layer = f.client(cid).layer(&surf);
+        let green = solid_bgra(800, 400, [0, 255, 0, 255], false);
+        layer.set_size(800, 400);
+        layer.attach_shm_buffer((800, 400), &green);
+        layer.ack_last_and_commit();
+        f.double_roundtrip(cid);
+    }
+    let mut backend = f.state().backend.take().expect("renderer installed");
+    let composed = {
+        let ren = backend.renderer();
+        let elements = crate::render::compose_frame(f.state(), ren, &output, Vec::new());
+        let refs: Vec<&crate::render::OutputRenderElements> = elements.iter().collect();
+        crate::render::render_elements_to_rgba(
+            ren,
+            Size::<i32, Physical>::from((800, 400)),
+            Scale::from(1.0),
+            &refs,
+        )
+        .expect("render transparent png over background layer")
+    };
+    f.state().backend = Some(backend);
+    let name = output.name();
+    f.state().render.remove_output(&name);
+    gl::uninstall(&mut f);
+
+    // Center of logo is opaque red; transparent border & pillarbox show #102030, NOT green!
+    assert_eq!(
+        px(&composed, 400, 200),
+        [255, 0, 0, 255],
+        "opaque logo center is red"
+    );
+    assert_eq!(
+        px(&composed, 230, 200),
+        [0x10, 0x20, 0x30, 255],
+        "transparent PNG border uses background.color, not underlying layer"
+    );
+    assert_eq!(
+        px(&composed, 50, 200),
+        [0x10, 0x20, 0x30, 255],
+        "pillarbox uses background.color, not underlying layer"
+    );
+}

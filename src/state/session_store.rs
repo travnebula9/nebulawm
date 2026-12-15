@@ -146,11 +146,13 @@ impl DriftWm {
         // self-heals on the next write instead of crashing every startup.
         // Validated before the migration below, in the convention the numbers on
         // disk are actually in.
+        const MAX_SESSION_ENTRIES: usize = 512;
         let chrome = self.suspended_chrome();
         let entries: Vec<SessionEntry> = envelope
             .entries
             .into_iter()
             .filter(valid_entry_geometry)
+            .take(MAX_SESSION_ENTRIES)
             .map(|entry| {
                 if envelope.version == 1 {
                     body_entry_to_frame(entry, chrome)

@@ -179,8 +179,11 @@ pub(crate) fn set_gamma_for_crtc_legacy(
             return None;
         }
         None => {
+            if len <= 1 {
+                tracing::warn!("legacy set_gamma: unsupported gamma length {len}");
+                return None;
+            }
             // Legacy ioctl has no reset — fill an identity ramp manually.
-            // `len > 0` ensured above; we trust `len > 1` (any real LUT).
             let mut buf = vec![0u16; len * 3];
             let (r_buf, rest) = buf.split_at_mut(len);
             let (g_buf, b_buf) = rest.split_at_mut(len);

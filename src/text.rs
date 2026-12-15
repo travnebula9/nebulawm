@@ -152,13 +152,43 @@ fn shape_line(
     buffer
 }
 
+/// Hard ceiling on single-line text shaped on the main render thread so an
+/// untrusted window title (e.g. a megabyte XWayland `WM_NAME`) cannot stall
+/// the compositor via `O(N log N)` HarfBuzz shaping.
+const MAX_SINGLE_LINE_CHARS: usize = 512;
+
+/// Normalize untrusted single-line UI text: strip/replace control characters
+/// (preventing multi-line `\n` truncation bypasses) and bound character length.
+pub fn sanitize_single_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let needs_clean = text
+        .chars()
+        .enumerate()
+        .any(|(i, c)| i >= MAX_SINGLE_LINE_CHARS || c.is_control());
+    if !needs_clean {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len().min(MAX_SINGLE_LINE_CHARS * 4));
+    for c in text.chars().take(MAX_SINGLE_LINE_CHARS) {
+        if c == '\n' || c == '\r' || c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Pixel width of `text` shaped at `size`. `0` for empty text.
 pub fn measure(text: &str, font: &str, size: f32, weight: FontWeight) -> i32 {
     if text.is_empty() || !fonts_available() {
         return 0;
     }
+    let clean = sanitize_single_line(text);
+    if clean.is_empty() {
+        return 0;
+    }
     with_font_system(|fs| {
-        shape_line(fs, text, font, size, weight)
+        shape_line(fs, &clean, font, size, weight)
             .layout_runs()
             .map(|run| run.line_w)
             .fold(0.0_f32, f32::max)
@@ -180,9 +210,10 @@ pub fn fit_text(
     if !fonts_available() {
         return (String::new(), 0);
     }
-    let full = measure(text, font, size, weight);
+    let clean = sanitize_single_line(text);
+    let full = measure(&clean, font, size, weight);
     if full <= max_width {
-        return (text.to_string(), full);
+        return (clean.into_owned(), full);
     }
 
     let ellipsis = ELLIPSIS.to_string();
@@ -192,7 +223,7 @@ pub fn fit_text(
 
     // Largest character prefix whose `prefix + …` still fits. `lo` always fits
     // (a zero-char prefix is just the ellipsis), `hi` never fits.
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = clean.chars().collect();
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo + 1 < hi {
         let mid = (lo + hi) / 2;
@@ -330,5 +361,16 @@ mod tests {
         let (s, w) = fit_text("Title", FONT, 13.0, FontWeight::Normal, 1);
         assert_eq!(s, "");
         assert_eq!(w, 0);
+    }
+
+    #[test]
+    fn sanitize_single_line_strips_controls_and_caps_length() {
+        let dirty = format!("line1\nline2\r\0\x07\t{}", "a".repeat(2000));
+        let clean = sanitize_single_line(&dirty);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\0'));
+        assert!(!clean.contains('\x07'));
+        assert!(clean.chars().count() <= MAX_SINGLE_LINE_CHARS);
     }
 }

@@ -171,6 +171,10 @@ impl XdgShellHandler for DriftWm {
         surface: ToplevelSurface,
         output: Option<wl_output::WlOutput>,
     ) {
+        if self.session_lock.is_locked() {
+            surface.send_configure();
+            return;
+        }
         let wl_surface = surface.wl_surface().clone();
         let client_output = output.and_then(|wo| smithay::output::Output::from_resource(&wo));
         if self.queues_geometry_request(&wl_surface) {
@@ -185,6 +189,10 @@ impl XdgShellHandler for DriftWm {
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if self.session_lock.is_locked() {
+            surface.send_configure();
+            return;
+        }
         self.pending_fullscreen.remove(surface.wl_surface());
         if let Some(output) = self.find_fullscreen_output_for_surface(surface.wl_surface()) {
             self.exit_fullscreen_on(&output);
@@ -192,6 +200,10 @@ impl XdgShellHandler for DriftWm {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if self.session_lock.is_locked() {
+            surface.send_configure();
+            return;
+        }
         let wl_surface = surface.wl_surface().clone();
         if self.queues_geometry_request(&wl_surface) {
             self.pending_fit.insert(wl_surface);
@@ -204,6 +216,10 @@ impl XdgShellHandler for DriftWm {
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        if self.session_lock.is_locked() {
+            surface.send_configure();
+            return;
+        }
         let wl_surface = surface.wl_surface().clone();
         self.pending_fit.remove(&wl_surface);
         let window = self.window_for_surface(&wl_surface);
@@ -439,6 +455,9 @@ impl XdgShellHandler for DriftWm {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let wl_surface = surface.wl_surface().clone();
         if driftwm::config::applied_rule(&wl_surface).is_some_and(|r| r.widget) {
             return;
@@ -542,6 +561,9 @@ impl XdgShellHandler for DriftWm {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let wl_surface = surface.wl_surface().clone();
         if driftwm::config::applied_rule(&wl_surface).is_some_and(|r| r.widget) {
             return;

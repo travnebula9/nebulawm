@@ -325,9 +325,13 @@ impl ToplevelData {
         D: Dispatch<ZwlrForeignToplevelHandleV1, ()>,
         D: 'static,
     {
-        let toplevel = client
-            .create_resource::<ZwlrForeignToplevelHandleV1, _, D>(handle, manager.version(), ())
-            .unwrap();
+        let Ok(toplevel) = client.create_resource::<ZwlrForeignToplevelHandleV1, _, D>(
+            handle,
+            manager.version(),
+            (),
+        ) else {
+            return;
+        };
         manager.toplevel(&toplevel);
 
         if let Some(title) = &self.title {

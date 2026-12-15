@@ -6,7 +6,7 @@ use smithay::backend::renderer::gles::{
 use smithay::output::Output;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
 
-use driftwm::config::BackgroundKind;
+use driftwm::config::{BackgroundKind, WallpaperMode};
 
 use super::elements::{OutputRenderElements, TileShaderElement};
 use super::shaders::{
@@ -32,9 +32,20 @@ enum BgKind {
     /// Procedural `PixelShaderElement` — dot grid or a `type = "shader"` source.
     Shader(PixelShaderElement),
     /// Image tiled across the canvas (`tile_bg.glsl`), scrolls with the camera.
-    Tile(TileShaderElement),
-    /// Single image cover-fit to the viewport (`wallpaper_bg.glsl`), fixed.
-    Wallpaper(TileShaderElement),
+    Tile {
+        elem: TileShaderElement,
+        scale: f64,
+        bg_color: (f32, f32, f32),
+    },
+    /// Single image fitted/tiled to the viewport, fixed (does not scroll/zoom).
+    Wallpaper {
+        elem: TileShaderElement,
+        mode: WallpaperMode,
+        scale: f64,
+        bg_color: (f32, f32, f32),
+        last_output_size: Size<i32, Logical>,
+        last_usable_area: Rectangle<i32, Logical>,
+    },
     /// `type = "shader"` sampling a bound `texture` (`compile_textured_bg_shader`).
     TexturedShader(TileShaderElement),
 }
@@ -49,33 +60,166 @@ fn bg_opaque_regions(
     if transparent { None } else { Some(vec![area]) }
 }
 
-/// Texel sub-rect of a `tex_w`×`tex_h` wallpaper to sample so it fills the
-/// output while preserving aspect (GNOME "zoom" / CSS `cover`): the largest
-/// centered crop whose aspect matches the output. Stretching this sub-rect
-/// across the whole output is uniform in both axes, so nothing distorts.
-fn wallpaper_cover_src(
+/// UV affine transform `(u_uv_scale, u_uv_offset)` mapping output-spanning
+/// `v_coords` in `[0, 1]` to texture coordinates for `WallpaperMode`.
+/// Coordinates outside `[0, 1]` render solid black bars (used by `Fit` and
+/// `Center` when the image is smaller than the output).
+///
+/// `Fit` and `Center` position and size the image within `usable_area` (the
+/// monitor region excluding bars/panels such as the top bar), while `Fill` and
+/// `Stretch` span the full `output_size`.
+pub(super) fn wallpaper_uv_transform(
+    mode: WallpaperMode,
     tex_w: i32,
     tex_h: i32,
     output_size: Size<i32, Logical>,
-) -> Rectangle<f64, smithay::utils::Buffer> {
+    usable_area: Rectangle<i32, Logical>,
+    scale: f64,
+) -> ((f32, f32), (f32, f32)) {
     let tw = tex_w.max(1) as f64;
     let th = tex_h.max(1) as f64;
-    let output_aspect = output_size.w.max(1) as f64 / output_size.h.max(1) as f64;
-    let (sub_w, sub_h) = if tw / th > output_aspect {
-        (th * output_aspect, th) // image relatively wider: crop the sides
+    let ow = output_size.w.max(1) as f64;
+    let oh = output_size.h.max(1) as f64;
+    let (rx, ry, rw, rh) = if usable_area.size.w > 0 && usable_area.size.h > 0 {
+        (
+            usable_area.loc.x as f64,
+            usable_area.loc.y as f64,
+            usable_area.size.w as f64,
+            usable_area.size.h as f64,
+        )
     } else {
-        (tw, tw / output_aspect) // image relatively taller: crop top/bottom
+        (0.0, 0.0, ow, oh)
     };
-    Rectangle::new(
-        Point::from(((tw - sub_w) / 2.0, (th - sub_h) / 2.0)),
-        Size::from((sub_w, sub_h)),
+    let tex_aspect = tw / th;
+
+    let (img_x0, img_y0, img_w, img_h) = match mode {
+        WallpaperMode::Fill => {
+            let out_aspect = ow / oh;
+            let (w, h) = if tex_aspect > out_aspect {
+                (oh * tex_aspect, oh)
+            } else {
+                (ow, ow / tex_aspect)
+            };
+            ((ow - w) * 0.5, (oh - h) * 0.5, w, h)
+        }
+        WallpaperMode::Fit => {
+            let usable_aspect = rw / rh;
+            let (w, h) = if tex_aspect > usable_aspect {
+                (rw, rw / tex_aspect)
+            } else {
+                (rh * tex_aspect, rh)
+            };
+            (rx + (rw - w) * 0.5, ry + (rh - h) * 0.5, w, h)
+        }
+        WallpaperMode::Stretch | WallpaperMode::Tile => (0.0, 0.0, ow, oh),
+        WallpaperMode::Center => {
+            let s = scale.max(0.05);
+            let w = tw * s;
+            let h = th * s;
+            (rx + (rw - w) * 0.5, ry + (rh - h) * 0.5, w, h)
+        }
+    };
+
+    let sx = ow / img_w.max(1e-6);
+    let sy = oh / img_h.max(1e-6);
+    let ox = -img_x0 / img_w.max(1e-6);
+    let oy = -img_y0 / img_h.max(1e-6);
+    ((sx as f32, sy as f32), (ox as f32, oy as f32))
+}
+
+pub(super) fn bg_color_rgb(color: [u8; 4]) -> (f32, f32, f32) {
+    (
+        color[0] as f32 / 255.0,
+        color[1] as f32 / 255.0,
+        color[2] as f32 / 255.0,
     )
+}
+
+pub(super) fn wallpaper_uv_uniforms(
+    mode: WallpaperMode,
+    tex_w: i32,
+    tex_h: i32,
+    output_size: Size<i32, Logical>,
+    usable_area: Rectangle<i32, Logical>,
+    scale: f64,
+    bg_color: (f32, f32, f32),
+) -> Vec<Uniform<'static>> {
+    let (uv_scale, uv_offset) =
+        wallpaper_uv_transform(mode, tex_w, tex_h, output_size, usable_area, scale);
+    vec![
+        Uniform::new("u_uv_scale", uv_scale),
+        Uniform::new("u_uv_offset", uv_offset),
+        Uniform::new("u_bg_color", bg_color),
+    ]
+}
+
+pub(super) fn wallpaper_tile_uniforms(
+    tex_w: i32,
+    tex_h: i32,
+    output_size: Size<i32, Logical>,
+    usable_area: Rectangle<i32, Logical>,
+    scale: f64,
+    bg_color: (f32, f32, f32),
+) -> Vec<Uniform<'static>> {
+    let s = scale.max(0.05);
+    let tile_w = (tex_w.max(1) as f64 * s).max(1.0);
+    let tile_h = (tex_h.max(1) as f64 * s).max(1.0);
+    let origin_x = if usable_area.size.w > 0 {
+        usable_area.loc.x as f64
+    } else {
+        0.0
+    };
+    let origin_y = if usable_area.size.h > 0 {
+        usable_area.loc.y as f64
+    } else {
+        0.0
+    };
+    // Cancel tile_bg.glsl's `+ floor(u_tile_size * 0.5)` canvas-origin centering
+    // and align tile (0, 0) with the usable area's top-left (below any top bar).
+    let cam_x = -origin_x - (tile_w * 0.5).floor();
+    let cam_y = -origin_y - (tile_h * 0.5).floor();
+    vec![
+        Uniform::new("u_camera", (cam_x as f32, cam_y as f32)),
+        Uniform::new("u_tile_size", (tile_w as f32, tile_h as f32)),
+        Uniform::new(
+            "u_output_size",
+            (output_size.w as f32, output_size.h as f32),
+        ),
+        Uniform::new("u_bg_color", bg_color),
+    ]
+}
+
+fn effective_usable_area(
+    state: &crate::state::DriftWm,
+    output: &Output,
+    output_size: Size<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let usable = state.usable_area_on(output);
+    if usable.size.w > 0 && usable.size.h > 0 {
+        usable
+    } else {
+        Rectangle::from_size(output_size)
+    }
+}
+
+fn effective_usable_area_by_name(
+    state: &crate::state::DriftWm,
+    output_name: &str,
+    output_size: Size<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    state
+        .space
+        .outputs()
+        .find(|o| o.name() == output_name)
+        .map(|o| effective_usable_area(state, o, output_size))
+        .unwrap_or_else(|| Rectangle::from_size(output_size))
 }
 
 /// Per-frame viewport inputs for [`BackgroundElement::update`].
 struct BgFrame {
     canvas_area: Rectangle<i32, Logical>,
     output_size: Size<i32, Logical>,
+    usable_area: Rectangle<i32, Logical>,
     canvas_w: i32,
     canvas_h: i32,
     camera: Point<f64, Logical>,
@@ -90,7 +234,7 @@ impl BackgroundElement {
     /// True for the camera-scrolling tiled image, whose uniforms move on every
     /// camera/zoom change — the winit backend forces a full redraw for it.
     pub fn is_tile(&self) -> bool {
-        matches!(self.kind, BgKind::Tile(_))
+        matches!(self.kind, BgKind::Tile { .. })
     }
 
     /// The render element for this frame, z-ordered as the canvas background.
@@ -102,11 +246,15 @@ impl BackgroundElement {
                 RescaleRenderElement::from_element(e.clone(), origin, zoom),
             ),
             // Tile and textured-shader share the canvas-sized, zoom-rescaled path.
-            BgKind::Tile(e) | BgKind::TexturedShader(e) => OutputRenderElements::TileBg(
-                RescaleRenderElement::from_element(e.clone(), origin, zoom),
-            ),
+            BgKind::Tile { elem: e, .. } | BgKind::TexturedShader(e) => {
+                OutputRenderElements::TileBg(RescaleRenderElement::from_element(
+                    e.clone(),
+                    origin,
+                    zoom,
+                ))
+            }
             // Viewport-fixed: already in output coords, no zoom rescale.
-            BgKind::Wallpaper(e) => OutputRenderElements::WallpaperBg(e.clone()),
+            BgKind::Wallpaper { elem: e, .. } => OutputRenderElements::WallpaperBg(e.clone()),
         })
     }
 
@@ -127,26 +275,63 @@ impl BackgroundElement {
                     ]);
                 }
             }
-            BgKind::Tile(e) => {
+            BgKind::Tile {
+                elem: e,
+                scale,
+                bg_color,
+            } => {
                 e.resize(f.canvas_area, bg_opaque_regions(transparent, f.canvas_area));
                 if f.camera_moved || f.zoom_changed {
+                    let s = scale.max(0.05);
+                    let tile_w = (e.tex_w as f64 * s).max(1.0) as f32;
+                    let tile_h = (e.tex_h as f64 * s).max(1.0) as f32;
                     e.update_uniforms(vec![
                         Uniform::new("u_camera", (f.camera.x as f32, f.camera.y as f32)),
-                        Uniform::new("u_tile_size", (e.tex_w as f32, e.tex_h as f32)),
+                        Uniform::new("u_tile_size", (tile_w, tile_h)),
                         Uniform::new("u_output_size", (f.canvas_w as f32, f.canvas_h as f32)),
+                        Uniform::new("u_bg_color", *bg_color),
                     ]);
                 }
             }
-            BgKind::Wallpaper(e) => {
-                // Viewport-fixed: size to the output (not the canvas), and never
-                // push uniforms. A stable CommitCounter across pans/zooms is the
-                // whole point of wallpaper mode being cheaper than tile mode —
-                // blur and elements above don't get damaged for background reasons.
-                // The cover crop (`set_src`) and `resize` both no-op unless the
-                // output actually changes size, so panning/zooming stays free.
+            BgKind::Wallpaper {
+                elem: e,
+                mode,
+                scale,
+                bg_color,
+                last_output_size,
+                last_usable_area,
+            } => {
+                // Viewport-fixed: size to the output (not the canvas), and only
+                // push uniforms when output dimensions or usable area (top bar /
+                // panels) change. A stable CommitCounter across pans/zooms keeps
+                // wallpaper mode free during canvas navigation — blur and
+                // elements above aren't damaged for background reasons.
                 let output_area = Rectangle::from_size(f.output_size);
                 e.resize(output_area, bg_opaque_regions(transparent, output_area));
-                e.set_src(wallpaper_cover_src(e.tex_w, e.tex_h, f.output_size));
+                if f.output_size != *last_output_size || f.usable_area != *last_usable_area {
+                    *last_output_size = f.output_size;
+                    *last_usable_area = f.usable_area;
+                    let uniforms = match *mode {
+                        WallpaperMode::Tile => wallpaper_tile_uniforms(
+                            e.tex_w,
+                            e.tex_h,
+                            f.output_size,
+                            f.usable_area,
+                            *scale,
+                            *bg_color,
+                        ),
+                        other => wallpaper_uv_uniforms(
+                            other,
+                            e.tex_w,
+                            e.tex_h,
+                            f.output_size,
+                            f.usable_area,
+                            *scale,
+                            *bg_color,
+                        ),
+                    };
+                    e.update_uniforms(uniforms);
+                }
             }
             BgKind::TexturedShader(e) => {
                 // Scrolls/zooms like the plain shader bg. `u_output_size` co-varies
@@ -184,6 +369,7 @@ pub fn update_background_element(
     let zoom_changed = cur_zoom != last_rendered_zoom;
     let output_name = output.name();
     let output_size = crate::state::output_logical_size(output);
+    let usable_area = effective_usable_area(state, output, output_size);
     let canvas_w = (output_size.w as f64 / cur_zoom).ceil() as i32;
     let canvas_h = (output_size.h as f64 / cur_zoom).ceil() as i32;
     let canvas_area = Rectangle::from_size((canvas_w, canvas_h).into());
@@ -208,6 +394,7 @@ pub fn update_background_element(
     let frame = BgFrame {
         canvas_area,
         output_size,
+        usable_area,
         canvas_w,
         canvas_h,
         camera: cur_camera,
@@ -422,7 +609,7 @@ fn try_init_shader_chunks(
 ) -> ShaderBakeOutcome {
     use crate::render::ShaderChunkCache;
 
-    let src = match std::fs::read_to_string(path) {
+    let src = match read_shader_file(path) {
         Ok(s) => s,
         Err(e) => return ShaderBakeOutcome::Failed(format!("background shader '{path}': {e}")),
     };
@@ -530,19 +717,24 @@ fn try_init_texture_bg(
         ));
     }
 
-    let (texture, w, h, has_transparency) = load_image_to_texture(renderer, path)?;
+    let (texture, w, h, _) = load_image_to_texture(renderer, path)?;
 
-    let mirror = matches!(mode, TextureBgMode::Tile) && state.config.background.mirror_tile;
-    let shader_slot = match (mode, mirror) {
-        (TextureBgMode::Tile, false) => &mut state.render.tile_shader,
-        (TextureBgMode::Tile, true) => &mut state.render.tile_mirror_shader,
-        (TextureBgMode::Wallpaper, _) => &mut state.render.wallpaper_shader,
+    let wallpaper_mode = state.config.background.wallpaper_mode;
+    let scale = state.config.background.wallpaper_scale;
+    let bg_color = bg_color_rgb(state.config.background.color);
+    let uses_tile_shader = matches!(mode, TextureBgMode::Tile)
+        || (matches!(mode, TextureBgMode::Wallpaper) && wallpaper_mode == WallpaperMode::Tile);
+    let mirror = uses_tile_shader && state.config.background.mirror_tile;
+    let shader_slot = match (uses_tile_shader, mirror) {
+        (true, false) => &mut state.render.tile_shader,
+        (true, true) => &mut state.render.tile_mirror_shader,
+        (false, _) => &mut state.render.wallpaper_shader,
     };
     if shader_slot.is_none() {
-        *shader_slot = match (mode, mirror) {
-            (TextureBgMode::Tile, false) => compile_tile_bg_shader(renderer),
-            (TextureBgMode::Tile, true) => compile_tile_bg_mirror_shader(renderer),
-            (TextureBgMode::Wallpaper, _) => compile_wallpaper_bg_shader(renderer),
+        *shader_slot = match (uses_tile_shader, mirror) {
+            (true, false) => compile_tile_bg_shader(renderer),
+            (true, true) => compile_tile_bg_mirror_shader(renderer),
+            (false, _) => compile_wallpaper_bg_shader(renderer),
         };
     }
     let Some(shader) = shader_slot.clone() else {
@@ -555,20 +747,34 @@ fn try_init_texture_bg(
     };
 
     let area = Rectangle::from_size(initial_size);
+    let usable_area = effective_usable_area_by_name(state, output_name, initial_size);
     let uniforms = match mode {
-        TextureBgMode::Tile => vec![
-            Uniform::new("u_camera", (0.0f32, 0.0f32)),
-            Uniform::new("u_tile_size", (w as f32, h as f32)),
-            Uniform::new(
-                "u_output_size",
-                (initial_size.w as f32, initial_size.h as f32),
-            ),
-        ],
-        // Wallpaper shader has no camera/zoom/time uniforms; aspect-preserving
-        // cover-fit is applied per-frame via `set_src`, not a uniform.
-        TextureBgMode::Wallpaper => vec![],
+        TextureBgMode::Tile => {
+            let s = scale.max(0.05);
+            let tile_w = (w as f64 * s).max(1.0) as f32;
+            let tile_h = (h as f64 * s).max(1.0) as f32;
+            vec![
+                Uniform::new("u_camera", (0.0f32, 0.0f32)),
+                Uniform::new("u_tile_size", (tile_w, tile_h)),
+                Uniform::new(
+                    "u_output_size",
+                    (initial_size.w as f32, initial_size.h as f32),
+                ),
+                Uniform::new("u_bg_color", bg_color),
+            ]
+        }
+        TextureBgMode::Wallpaper => match wallpaper_mode {
+            WallpaperMode::Tile => {
+                wallpaper_tile_uniforms(w, h, initial_size, usable_area, scale, bg_color)
+            }
+            other => wallpaper_uv_uniforms(other, w, h, initial_size, usable_area, scale, bg_color),
+        },
     };
-    let transparent = has_transparency;
+    // Both wallpaper_bg.glsl and tile_bg.glsl composite image alpha over
+    // u_bg_color and emit alpha = 1.0, so the background element is always
+    // opaque and occludes any external WlrLayer::Background surface (such as
+    // Noctalia's default wallpaper) underneath.
+    let transparent = false;
     let elem = TileShaderElement::new(
         shader,
         texture,
@@ -581,8 +787,19 @@ fn try_init_texture_bg(
         Kind::Unspecified,
     );
     let kind = match mode {
-        TextureBgMode::Tile => BgKind::Tile(elem),
-        TextureBgMode::Wallpaper => BgKind::Wallpaper(elem),
+        TextureBgMode::Tile => BgKind::Tile {
+            elem,
+            scale,
+            bg_color,
+        },
+        TextureBgMode::Wallpaper => BgKind::Wallpaper {
+            elem,
+            mode: wallpaper_mode,
+            scale,
+            bg_color,
+            last_output_size: initial_size,
+            last_usable_area: usable_area,
+        },
     };
     state.render.cached_bg.insert(
         output_name.to_string(),
@@ -628,8 +845,7 @@ fn try_init_textured_shader_bg(
     path: &str,
     texture: &str,
 ) -> Result<(), String> {
-    let src =
-        std::fs::read_to_string(path).map_err(|e| format!("background shader '{path}': {e}"))?;
+    let src = read_shader_file(path).map_err(|e| format!("background shader '{path}': {e}"))?;
     let shader = compile_textured_bg_shader(renderer, &src)
         .map_err(|e| format!("background shader '{path}': {e}"))?;
     let (tex, w, h, _) = load_image_to_texture(renderer, texture)?;
@@ -676,6 +892,46 @@ fn try_init_textured_shader_bg(
 
 /// Returns `(texture, width, height, has_transparency)`. `has_transparency`
 /// drops the opaque fast path so sub-255-alpha pixels blend over the layer below.
+/// Read a GLSL shader file with a regular-file check and 1 MiB ceiling so a
+/// FIFO, `/dev/zero`, or multi-GiB file cannot stall or OOM the main thread.
+pub(super) fn read_shader_file(path: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    const MAX_SHADER_BYTES: u64 = 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if meta.len() > MAX_SHADER_BYTES {
+        return Err(format!("exceeds {MAX_SHADER_BYTES}-byte shader limit"));
+    }
+    let mut buf = String::new();
+    file.take(MAX_SHADER_BYTES + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_SHADER_BYTES {
+        return Err(format!("exceeds {MAX_SHADER_BYTES}-byte shader limit"));
+    }
+    Ok(buf)
+}
+
+/// Decode a wallpaper image with explicit dimension and allocation caps so
+/// decompression bombs cannot exhaust compositor memory.
+pub(super) fn decode_bounded_rgba(path: &str) -> Result<image::RgbaImage, String> {
+    const MAX_IMAGE_DIM: u32 = 16384;
+    const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+    let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|img| img.into_rgba8())
+        .map_err(|e| e.to_string())
+}
+
 fn load_image_to_texture(
     renderer: &mut GlesRenderer,
     path: &str,
@@ -683,23 +939,26 @@ fn load_image_to_texture(
     use smithay::backend::renderer::ImportMem;
     use smithay::utils::Buffer;
 
-    let img = match image::open(path) {
-        Ok(img) => img.into_rgba8(),
+    let img = match decode_bounded_rgba(path) {
+        Ok(img) => img,
         Err(e) => {
             tracing::error!("Failed to load image {path}: {e}, using default shader");
             return Err(format!("background image '{path}': {e}"));
         }
     };
     let (w, h) = img.dimensions();
+    let (Ok(wi), Ok(hi)) = (i32::try_from(w), i32::try_from(h)) else {
+        return Err(format!("background image '{path}': dimensions exceed i32"));
+    };
     let raw = img.into_raw();
     let has_transparency = raw.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
     match renderer.import_memory(
         &raw,
         Fourcc::Abgr8888,
-        Size::<i32, Buffer>::from((w as i32, h as i32)),
+        Size::<i32, Buffer>::from((wi, hi)),
         false,
     ) {
-        Ok(texture) => Ok((texture, w as i32, h as i32, has_transparency)),
+        Ok(texture) => Ok((texture, wi, hi, has_transparency)),
         Err(e) => {
             tracing::error!("Failed to upload texture from {path}: {e}, using default shader");
             Err(format!(
@@ -727,7 +986,7 @@ fn init_shader_bg(
     } else {
         let mut err: Option<String> = None;
         let shader_source = match &state.config.background.kind {
-            BackgroundKind::Shader { path, .. } => match std::fs::read_to_string(path) {
+            BackgroundKind::Shader { path, .. } => match read_shader_file(path) {
                 Ok(src) => src,
                 Err(e) => {
                     tracing::error!("Failed to read shader {path}: {e}, using default");
@@ -743,9 +1002,15 @@ fn init_shader_bg(
             Err(e) => {
                 tracing::error!("Failed to compile shader: {e}, using default");
                 err.get_or_insert_with(|| format!("background shader: compile error: {e}"));
-                renderer
+                match renderer
                     .compile_custom_pixel_shader(driftwm::config::DEFAULT_SHADER, BG_UNIFORMS)
-                    .expect("Default shader must compile")
+                {
+                    Ok(s) => s,
+                    Err(e2) => {
+                        tracing::error!("Default background shader compile failed: {e2}");
+                        return Some(Err(format!("default background shader: {e2}")));
+                    }
+                }
             }
         };
 
@@ -796,7 +1061,7 @@ fn shader_no_texture_dispatch(
     output_name: &str,
     path: &str,
 ) -> Option<Result<(), String>> {
-    if let Ok(src) = std::fs::read_to_string(path)
+    if let Ok(src) = read_shader_file(path)
         && references_uniform(&src, "sampler2D", "tex")
     {
         init_default_shader_bg(state, renderer, initial_size, output_name);
@@ -827,9 +1092,13 @@ fn init_default_shader_bg(
         cached.clone()
     } else {
         let src = driftwm::config::DEFAULT_SHADER;
-        let compiled = renderer
-            .compile_custom_pixel_shader(src, BG_UNIFORMS)
-            .expect("Default shader must compile");
+        let compiled = match renderer.compile_custom_pixel_shader(src, BG_UNIFORMS) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("Default background shader compile failed: {e}");
+                return;
+            }
+        };
         state.render.background_is_animated = references_uniform(src, "float", "u_time");
         state.render.background_uses_camera = references_uniform(src, "vec2", "u_camera");
         state.render.background_uses_zoom = references_uniform(src, "float", "u_zoom");
@@ -877,39 +1146,184 @@ mod tests {
         Size::from((w, h))
     }
 
-    #[test]
-    fn cover_matching_aspect_samples_whole_texture() {
-        let src = wallpaper_cover_src(1600, 900, out(1920, 1080));
-        assert_eq!(src.loc, Point::from((0.0, 0.0)));
-        assert_eq!(src.size, Size::from((1600.0, 900.0)));
+    fn full(w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::from_size(out(w, h))
     }
 
     #[test]
-    fn cover_wide_image_crops_sides_keeps_full_height() {
-        // 2:1 image on a 16:9 output → crop left/right, keep full height, centered.
-        let src = wallpaper_cover_src(2000, 1000, out(1920, 1080));
-        assert!((src.size.h - 1000.0).abs() < 1e-9);
-        assert!(src.size.w < 2000.0);
-        assert!((src.loc.x - (2000.0 - src.size.w) / 2.0).abs() < 1e-9);
-        assert_eq!(src.loc.y, 0.0);
+    fn fill_matching_aspect_samples_whole_texture() {
+        let (scale, offset) = wallpaper_uv_transform(
+            WallpaperMode::Fill,
+            1600,
+            900,
+            out(1920, 1080),
+            full(1920, 1080),
+            1.0,
+        );
+        assert!((scale.0 - 1.0).abs() < 1e-6);
+        assert!((scale.1 - 1.0).abs() < 1e-6);
+        assert!(offset.0.abs() < 1e-6);
+        assert!(offset.1.abs() < 1e-6);
     }
 
     #[test]
-    fn cover_tall_image_crops_top_bottom_keeps_full_width() {
-        // 1:1 image on a 16:9 output → crop top/bottom, keep full width, centered.
-        let src = wallpaper_cover_src(1000, 1000, out(1920, 1080));
-        assert!((src.size.w - 1000.0).abs() < 1e-9);
-        assert!(src.size.h < 1000.0);
-        assert_eq!(src.loc.x, 0.0);
-        assert!((src.loc.y - (1000.0 - src.size.h) / 2.0).abs() < 1e-9);
+    fn fill_wide_image_crops_sides_keeps_full_height() {
+        let (scale, offset) = wallpaper_uv_transform(
+            WallpaperMode::Fill,
+            2000,
+            1000,
+            out(1920, 1080),
+            full(1920, 1080),
+            1.0,
+        );
+        assert!(scale.0 < 1.0);
+        assert!((scale.1 - 1.0).abs() < 1e-6);
+        assert!((offset.0 - (1.0 - scale.0) * 0.5).abs() < 1e-6);
+        assert!(offset.1.abs() < 1e-6);
     }
 
     #[test]
-    fn cover_sampled_rect_matches_output_aspect() {
-        // The sampled sub-rect must share the output's aspect so stretching it
-        // across the full output is distortion-free.
-        let src = wallpaper_cover_src(1234, 5678, out(1920, 1080));
-        let sampled_aspect = src.size.w / src.size.h;
-        assert!((sampled_aspect - 1920.0 / 1080.0).abs() < 1e-6);
+    fn fill_tall_image_crops_top_bottom_keeps_full_width() {
+        let (scale, offset) = wallpaper_uv_transform(
+            WallpaperMode::Fill,
+            1000,
+            1000,
+            out(1920, 1080),
+            full(1920, 1080),
+            1.0,
+        );
+        assert!((scale.0 - 1.0).abs() < 1e-6);
+        assert!(scale.1 < 1.0);
+        assert!(offset.0.abs() < 1e-6);
+        assert!((offset.1 - (1.0 - scale.1) * 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fill_sampled_rect_matches_output_aspect() {
+        let (scale, _) = wallpaper_uv_transform(
+            WallpaperMode::Fill,
+            1234,
+            5678,
+            out(1920, 1080),
+            full(1920, 1080),
+            1.0,
+        );
+        let sampled_w = 1234.0 * scale.0 as f64;
+        let sampled_h = 5678.0 * scale.1 as f64;
+        assert!((sampled_w / sampled_h - 1920.0 / 1080.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fit_square_image_on_widescreen_pillarboxes_cleanly() {
+        // 2048x2048 on 1920x1080 -> full height (scale.1 == 1), pillarboxed horizontally (scale.0 == 16/9).
+        let (scale, offset) = wallpaper_uv_transform(
+            WallpaperMode::Fit,
+            2048,
+            2048,
+            out(1920, 1080),
+            full(1920, 1080),
+            1.0,
+        );
+        let expected_sx = 1920.0f32 / 1080.0f32;
+        assert!((scale.0 - expected_sx).abs() < 1e-5);
+        assert!((scale.1 - 1.0).abs() < 1e-6);
+        // Screen center maps to texture center (0.5, 0.5).
+        assert!((0.5 * scale.0 + offset.0 - 0.5).abs() < 1e-5);
+        assert!((0.5 * scale.1 + offset.1 - 0.5).abs() < 1e-5);
+        // Left/right edges fall outside [0, 1] -> black bars.
+        assert!(offset.0 < 0.0);
+        assert!(scale.0 + offset.0 > 1.0);
+    }
+
+    #[test]
+    fn fit_respects_top_bar_exclusive_zone() {
+        // 2048x2048 on 1920x1080 with a 40px top bar -> usable area is (0, 40, 1920, 1040).
+        // Image should be 1040x1040 centered horizontally at x=[440..1480] and vertically at y=[40..1080].
+        let usable = Rectangle::new((0, 40).into(), (1920, 1040).into());
+        let (scale, offset) =
+            wallpaper_uv_transform(WallpaperMode::Fit, 2048, 2048, out(1920, 1080), usable, 1.0);
+        let uv_at = |x: f32, y: f32| -> (f32, f32) {
+            (
+                (x / 1920.0) * scale.0 + offset.0,
+                (y / 1080.0) * scale.1 + offset.1,
+            )
+        };
+        // Top bar area (y = 20) is above image (uv.y < 0).
+        assert!(uv_at(960.0, 20.0).1 < 0.0);
+        // Bottom edge of top bar (y = 40) is top of image (uv.y == 0).
+        assert!(uv_at(960.0, 40.0).1.abs() < 1e-5);
+        // Bottom of screen (y = 1080) is bottom of image (uv.y == 1).
+        assert!((uv_at(960.0, 1080.0).1 - 1.0).abs() < 1e-5);
+        // Vertical center of usable area (y = 40 + 520 = 560) maps to texture center (0.5, 0.5).
+        let center = uv_at(960.0, 560.0);
+        assert!((center.0 - 0.5).abs() < 1e-5);
+        assert!((center.1 - 0.5).abs() < 1e-5);
+        // Left/right edges of image sit at x = 440 and x = 1480.
+        assert!(uv_at(440.0, 560.0).0.abs() < 1e-5);
+        assert!((uv_at(1480.0, 560.0).0 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fit_wide_image_on_square_letterboxes_cleanly() {
+        let (scale, offset) = wallpaper_uv_transform(
+            WallpaperMode::Fit,
+            2000,
+            1000,
+            out(1000, 1000),
+            full(1000, 1000),
+            1.0,
+        );
+        assert!((scale.0 - 1.0).abs() < 1e-6);
+        assert!((scale.1 - 2.0).abs() < 1e-6);
+        assert!(offset.0.abs() < 1e-6);
+        assert!((offset.1 - (-0.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stretch_maps_full_texture_to_full_output() {
+        let (scale, offset) = wallpaper_uv_transform(
+            WallpaperMode::Stretch,
+            2048,
+            2048,
+            out(1920, 1080),
+            full(1920, 1080),
+            1.0,
+        );
+        assert_eq!(scale, (1.0, 1.0));
+        assert_eq!(offset, (0.0, 0.0));
+    }
+
+    #[test]
+    fn center_respects_native_dimensions_scale_and_top_bar() {
+        // 500x500 image at 1.0x on 1000x1000 output occupies middle 50%.
+        let (scale, offset) = wallpaper_uv_transform(
+            WallpaperMode::Center,
+            500,
+            500,
+            out(1000, 1000),
+            full(1000, 1000),
+            1.0,
+        );
+        assert!((scale.0 - 2.0).abs() < 1e-6);
+        assert!((scale.1 - 2.0).abs() < 1e-6);
+        assert!((offset.0 - (-0.5)).abs() < 1e-6);
+        assert!((offset.1 - (-0.5)).abs() < 1e-6);
+
+        // At 0.5x scale on 2000x2000 image with a 100px top bar on 1000x1000:
+        // image is 1000x1000 centered around y = 100 + 450 = 550.
+        let usable = Rectangle::new((0, 100).into(), (1000, 900).into());
+        let (scale2, offset2) = wallpaper_uv_transform(
+            WallpaperMode::Center,
+            2000,
+            2000,
+            out(1000, 1000),
+            usable,
+            0.5,
+        );
+        assert!((scale2.0 - 1.0).abs() < 1e-6);
+        assert!((scale2.1 - 1.0).abs() < 1e-6);
+        assert!(offset2.0.abs() < 1e-6);
+        // Screen y = 550 (vy = 0.55) maps to texture center uv.y = 0.5.
+        assert!((0.55 * scale2.1 + offset2.1 - 0.5).abs() < 1e-5);
     }
 }

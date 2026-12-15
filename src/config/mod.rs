@@ -26,7 +26,7 @@ use defaults::{
     default_bindings, default_gesture_bindings, default_mouse_bindings, default_touch_bindings,
 };
 use parse_helpers::{
-    Warnings, clamp_warn, collect_warn, non_negative, parse_backend_config,
+    Warnings, clamp_warn, collect_warn, non_negative, parse_backend_config, parse_color,
     parse_decoration_config, parse_effects_config, parse_focus_placement, parse_output_outline,
     parse_output_rule, parse_window_rule, positive_or_default,
 };
@@ -784,7 +784,37 @@ impl Config {
             );
         }
 
+        let wallpaper_mode = match raw.background.wallpaper_mode.as_deref() {
+            None | Some("fill") => WallpaperMode::Fill,
+            Some("fit") => WallpaperMode::Fit,
+            Some("stretch") => WallpaperMode::Stretch,
+            Some("center") => WallpaperMode::Center,
+            Some("tile") => WallpaperMode::Tile,
+            Some(other) => {
+                warn_and_collect!(
+                    "config: unknown [background] wallpaper_mode \"{other}\", using fill"
+                );
+                WallpaperMode::Fill
+            }
+        };
+        let wallpaper_scale = clamp_warn(
+            raw.background.wallpaper_scale.unwrap_or(1.0),
+            0.05,
+            4.0,
+            "background.wallpaper_scale",
+            &mut errors,
+        );
+        let bg_color = match raw.background.color.as_deref() {
+            Some(s) => parse_color(s).unwrap_or_else(|| {
+                warn_and_collect!("config: invalid [background] color '{s}', using #000000");
+                [0, 0, 0, 255]
+            }),
+            None => [0, 0, 0, 255],
+        };
         let background = BackgroundConfig {
+            wallpaper_mode,
+            wallpaper_scale,
+            color: bg_color,
             mirror_tile: raw.background.mirror_tile.unwrap_or(false),
             cache_shader: raw.background.cache_shader.unwrap_or(false),
             transparent_shader: raw.background.transparent_shader.unwrap_or(false),
@@ -1410,6 +1440,9 @@ fn resolve_background_kind(
         kind,
         path,
         texture,
+        wallpaper_mode: _,
+        wallpaper_scale: _,
+        color: _,
         mirror_tile: _,
         cache_shader: _,
         transparent_shader: _,

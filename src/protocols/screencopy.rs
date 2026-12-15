@@ -172,7 +172,13 @@ where
                     return;
                 };
 
-                let buffer_size = output.current_mode().unwrap().size;
+                let Some(mode) = output.current_mode() else {
+                    tracing::trace!("screencopy: output has no active mode");
+                    let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+                    frame.failed();
+                    return;
+                };
+                let buffer_size = mode.size;
                 let region_loc = Point::from((0, 0));
                 (frame, overlay_cursor, buffer_size, region_loc, output)
             }
@@ -199,9 +205,14 @@ where
                     return;
                 };
 
+                let Some(mode) = output.current_mode() else {
+                    tracing::trace!("screencopy: output has no active mode");
+                    let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+                    frame.failed();
+                    return;
+                };
                 let output_transform = output.current_transform();
-                let output_physical_size =
-                    output_transform.transform_size(output.current_mode().unwrap().size);
+                let output_physical_size = output_transform.transform_size(mode.size);
                 let output_rect = Rectangle::from_size(output_physical_size);
 
                 let rect = Rectangle::new(Point::from((x, y)), Size::from((width, height)));
@@ -219,6 +230,17 @@ where
                     .invert()
                     .transform_rect_in(clamped_rect, &output_physical_size);
 
+                if clamped_rect.size.w <= 0
+                    || clamped_rect.size.h <= 0
+                    || untransformed_rect.size.w <= 0
+                    || untransformed_rect.size.h <= 0
+                {
+                    tracing::trace!("screencopy: clamped region has zero area");
+                    let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+                    frame.failed();
+                    return;
+                }
+
                 (
                     frame,
                     overlay_cursor,
@@ -229,6 +251,18 @@ where
             }
             zwlr_screencopy_manager_v1::Request::Destroy => return,
             _ => unreachable!(),
+        };
+
+        let (Ok(buf_w), Ok(buf_h)) = (u32::try_from(buffer_size.w), u32::try_from(buffer_size.h))
+        else {
+            let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+            frame.failed();
+            return;
+        };
+        let Some(stride) = buf_w.checked_mul(4) else {
+            let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+            frame.failed();
+            return;
         };
 
         let overlay_cursor = overlay_cursor != 0;
@@ -248,25 +282,17 @@ where
         );
 
         // Advertise SHM buffer format
-        frame.buffer(
-            Format::Xrgb8888,
-            buffer_size.w as u32,
-            buffer_size.h as u32,
-            buffer_size.w as u32 * 4,
-        );
+        frame.buffer(Format::Xrgb8888, buf_w, buf_h, stride);
 
         if frame.version() >= 3 {
-            frame.linux_dmabuf(
-                Fourcc::Xrgb8888 as u32,
-                buffer_size.w as u32,
-                buffer_size.h as u32,
-            );
+            frame.linux_dmabuf(Fourcc::Xrgb8888 as u32, buf_w, buf_h);
             frame.buffer_done();
         }
 
         let state = state.screencopy_state();
-        let queue = state.queues.get_mut(manager).unwrap();
-        queue.pending_frames.insert(frame);
+        if let Some(queue) = state.queues.get_mut(manager) {
+            queue.pending_frames.insert(frame);
+        }
     }
 
     fn destroyed(
@@ -392,10 +418,12 @@ where
             ScreencopyBuffer::Dmabuf(dmabuf.clone())
         } else {
             let valid = shm::with_buffer_contents(&buffer, |_, _, buffer_data| {
-                buffer_data.format == Format::Xrgb8888
-                    && buffer_data.width == size.w
-                    && buffer_data.height == size.h
-                    && buffer_data.stride == size.w * 4
+                size.w.checked_mul(4).is_some_and(|expected_stride| {
+                    buffer_data.format == Format::Xrgb8888
+                        && buffer_data.width == size.w
+                        && buffer_data.height == size.h
+                        && buffer_data.stride == expected_stride
+                })
             })
             .unwrap_or(false);
 
@@ -421,10 +449,11 @@ where
 
         // Remove from pending_frames now that copy was requested
         let sc_state = state.screencopy_state();
-        let queue = sc_state.queues.get_mut(manager).unwrap();
-        queue.pending_frames.remove(frame);
-        if queue.is_empty() && !manager.is_alive() {
-            sc_state.queues.remove(manager);
+        if let Some(queue) = sc_state.queues.get_mut(manager) {
+            queue.pending_frames.remove(frame);
+            if queue.is_empty() && !manager.is_alive() {
+                sc_state.queues.remove(manager);
+            }
         }
     }
 

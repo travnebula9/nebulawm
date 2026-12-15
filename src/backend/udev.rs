@@ -475,87 +475,115 @@ pub fn init_udev(
                     continue;
                 }
             };
-            let device_fd = DrmDeviceFd::new(DeviceFd::from(fd));
+            let raw_device_fd = DeviceFd::from(fd);
+            let init_attempt = || {
+                let device_fd = DrmDeviceFd::new(raw_device_fd.clone());
 
-            // true = release existing CRTCs for a clean modeset (avoids conflicts
-            // with previous session's DRM state)
-            let (drm, drm_notifier) = match DrmDevice::new(device_fd.clone(), true) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!("{}: failed to create DRM device ({e})", path.display());
-                    continue;
-                }
-            };
-
-            if !gpu_has_connected_displays(&drm) {
-                tracing::info!("{}: no connected displays, trying next GPU", path.display());
-                continue;
-            }
-
-            let gbm = match GbmDevice::new(device_fd.clone()) {
-                Ok(g) => g,
-                Err(e) => {
-                    tracing::warn!("{}: failed to create GBM device ({e})", path.display());
-                    continue;
-                }
-            };
-
-            let egl_display = match unsafe { EGLDisplay::new(gbm.clone()) } {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!("{}: failed to create EGL display ({e})", path.display());
-                    continue;
-                }
-            };
-            // High priority lets the compositor's composite preempt a
-            // GPU-saturating client (shader compile, screen-share encode) instead
-            // of queuing behind it. EGL_IMG_context_priority is best-effort:
-            // smithay falls back to default priority if the extension is absent, and
-            // some drivers (notably NVIDIA) may only partially honor it.
-            let egl_context =
-                match EGLContext::new_with_priority(&egl_display, ContextPriority::High) {
-                    Ok(c) => c,
+                // true = release existing CRTCs for a clean modeset (avoids conflicts
+                // with previous session's DRM state)
+                let (drm, drm_notifier) = match DrmDevice::new(device_fd.clone(), true) {
+                    Ok(pair) => pair,
                     Err(e) => {
-                        tracing::warn!("{}: failed to create EGL context ({e})", path.display());
-                        continue;
+                        tracing::warn!("{}: failed to create DRM device ({e})", path.display());
+                        return None;
                     }
                 };
-            let render_formats: Vec<Format> = egl_context
-                .dmabuf_render_formats()
-                .iter()
-                .copied()
-                .filter(|f| {
-                    // Intel CCS modifiers increase display link bandwidth, which can
-                    // prevent high-res/high-refresh modes from working (e.g. ultrawides
-                    // that need DSC). Filter them out — the GPU falls back to
-                    // uncompressed framebuffers with no visual difference.
-                    let is_ccs = matches!(
-                        f.modifier,
-                        Modifier::I915_y_tiled_ccs
-                            | Modifier::I915_y_tiled_gen12_rc_ccs
-                            | Modifier::I915_y_tiled_gen12_mc_ccs
-                            // Yf_TILED_CCS
-                            | Modifier::Unrecognized(0x100000000000005)
-                            // Y_TILED_GEN12_RC_CCS_CC
-                            | Modifier::Unrecognized(0x100000000000008)
-                            // 4_TILED_DG2_RC_CCS
-                            | Modifier::Unrecognized(0x10000000000000a)
-                            // 4_TILED_DG2_MC_CCS
-                            | Modifier::Unrecognized(0x10000000000000b)
-                            // 4_TILED_DG2_RC_CCS_CC
-                            | Modifier::Unrecognized(0x10000000000000c)
-                    );
-                    !is_ccs
-                })
-                .collect();
-            let renderer =
-                match unsafe { smithay::backend::renderer::gles::GlesRenderer::new(egl_context) } {
+
+                if !gpu_has_connected_displays(&drm) {
+                    tracing::info!("{}: no connected displays, trying next GPU", path.display());
+                    return None;
+                }
+
+                let gbm = match GbmDevice::new(device_fd.clone()) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        tracing::warn!("{}: failed to create GBM device ({e})", path.display());
+                        return None;
+                    }
+                };
+
+                let egl_display = match unsafe { EGLDisplay::new(gbm.clone()) } {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::warn!("{}: failed to create EGL display ({e})", path.display());
+                        return None;
+                    }
+                };
+                // High priority lets the compositor's composite preempt a
+                // GPU-saturating client (shader compile, screen-share encode) instead
+                // of queuing behind it. EGL_IMG_context_priority is best-effort:
+                // smithay falls back to default priority if the extension is absent, and
+                // some drivers (notably NVIDIA) may only partially honor it.
+                let egl_context =
+                    match EGLContext::new_with_priority(&egl_display, ContextPriority::High) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!(
+                                "{}: failed to create EGL context ({e})",
+                                path.display()
+                            );
+                            return None;
+                        }
+                    };
+                let render_formats: Vec<Format> = egl_context
+                    .dmabuf_render_formats()
+                    .iter()
+                    .copied()
+                    .filter(|f| {
+                        // Intel CCS modifiers increase display link bandwidth, which can
+                        // prevent high-res/high-refresh modes from working (e.g. ultrawides
+                        // that need DSC). Filter them out — the GPU falls back to
+                        // uncompressed framebuffers with no visual difference.
+                        let is_ccs = matches!(
+                            f.modifier,
+                            Modifier::I915_y_tiled_ccs
+                                | Modifier::I915_y_tiled_gen12_rc_ccs
+                                | Modifier::I915_y_tiled_gen12_mc_ccs
+                                // Yf_TILED_CCS
+                                | Modifier::Unrecognized(0x100000000000005)
+                                // Y_TILED_GEN12_RC_CCS_CC
+                                | Modifier::Unrecognized(0x100000000000008)
+                                // 4_TILED_DG2_RC_CCS
+                                | Modifier::Unrecognized(0x10000000000000a)
+                                // 4_TILED_DG2_MC_CCS
+                                | Modifier::Unrecognized(0x10000000000000b)
+                                // 4_TILED_DG2_RC_CCS_CC
+                                | Modifier::Unrecognized(0x10000000000000c)
+                        );
+                        !is_ccs
+                    })
+                    .collect();
+                let renderer = match unsafe {
+                    smithay::backend::renderer::gles::GlesRenderer::new(egl_context)
+                } {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::warn!("{}: failed to create GLES renderer ({e})", path.display());
-                        continue;
+                        return None;
                     }
                 };
+                Some((
+                    drm,
+                    drm_notifier,
+                    gbm,
+                    egl_display,
+                    render_formats,
+                    renderer,
+                ))
+            };
+            let Some((drm, drm_notifier, gbm, egl_display, render_formats, renderer)) =
+                init_attempt()
+            else {
+                if let Ok(owned) = raw_device_fd.try_into()
+                    && let Err(e) = session.close(owned)
+                {
+                    tracing::warn!(
+                        "{}: failed to close skipped GPU via libseat ({e})",
+                        path.display()
+                    );
+                }
+                continue;
+            };
 
             // Ask EGL/Mesa for the actual rendering device — on split-DRM
             // systems the KMS node we opened has no render node, but Mesa

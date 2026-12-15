@@ -20,8 +20,20 @@ touch "$FUZZEL_CACHE"
 APPS_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/driftwm-spotlight-apps.tsv"
 
 # ~/.local first so it wins the first-seen dedup below.
-app_dirs=$(printf '%s' "$HOME/.local/share:$XDG_DATA_DIRS" | tr ':' '\n' | sed 's|$|/applications|')
-dirs_now=$(for dir in $app_dirs; do [ -d "$dir" ] && printf '%s\n' "$dir"; done)
+dirs_now=""
+old_ifs=$IFS
+IFS=':'
+for base in "$HOME/.local/share" $XDG_DATA_DIRS; do
+    [ -n "$base" ] || continue
+    dir="$base/applications"
+    if [ -d "$dir" ]; then
+        dirs_now="${dirs_now}${dir}
+"
+    fi
+done
+IFS=$old_ifs
+dirs_now=${dirs_now%
+}
 
 display=$(mktemp)
 lookup=$(mktemp)
@@ -36,19 +48,27 @@ rebuild=0
 if [ "$rebuild" = 0 ]; then
     [ "$dirs_now" = "$(cat "$APPS_CACHE.dirs" 2>/dev/null)" ] || rebuild=1
 fi
-if [ "$rebuild" = 0 ]; then
+if [ "$rebuild" = 0 ] && [ -n "$dirs_now" ]; then
     # Dir mtime catches installs/removals, file mtime catches edits.
-    stale=$(find $app_dirs -maxdepth 1 \( -type d -o -name '*.desktop' \) \
-        -newer "$APPS_CACHE" 2>/dev/null | head -1)
+    stale=$(printf '%s\n' "$dirs_now" | while IFS= read -r dir; do
+        find "$dir" -maxdepth 1 \( -type d -o -name '*.desktop' \) \
+            -newer "$APPS_CACHE" 2>/dev/null
+    done | head -1)
     [ -n "$stale" ] && rebuild=1
 fi
 if [ "$rebuild" = 1 ]; then
     set --
-    for dir in $dirs_now; do
-        for f in "$dir"/*.desktop; do
-            [ -f "$f" ] && set -- "$@" "$f"
+    if [ -n "$dirs_now" ]; then
+        old_ifs=$IFS
+        IFS='
+'
+        for dir in $dirs_now; do
+            for f in "$dir"/*.desktop; do
+                [ -f "$f" ] && set -- "$@" "$f"
+            done
         done
-    done
+        IFS=$old_ifs
+    fi
     # Same-dir temp so the mv is an atomic rename, never a truncated copy.
     tmp=$(mktemp "$APPS_CACHE.XXXXXX")
     if [ "$#" -gt 0 ]; then
@@ -95,7 +115,8 @@ driftwm msg state --json 2>/dev/null \
     | while IFS='	' read -r kind wid app_id title; do
         # Resolve app_id -> Name/Icon against the table: exact filename, then
         # filename substring, then StartupWMClass. Also tidies the title.
-        row=$(TITLE="$title" awk -F'\t' -v id="$app_id" '
+        row=$(TITLE="$title" APP_ID="$app_id" awk -F'\t' '
+            BEGIN { id = ENVIRON["APP_ID"] }
             $4 == id ".desktop" && exact == ""            { exact = $1 "\t" $2 }
             id != "" && index($4, id) && subm == ""       { subm = $1 "\t" $2 }
             id != "" && $5 == id && wm == ""              { wm = $1 "\t" $2 }
@@ -166,12 +187,27 @@ else
     exec_line=$(printf '%s' "$match" | cut -f3-)
     # Bump count in fuzzel's cache so mod+d ranking stays in sync.
     tmp=$(mktemp)
-    awk -F'|' -v d="$sel_did" '
+    SEL_DID="$sel_did" awk -F'|' '
+        BEGIN { d = ENVIRON["SEL_DID"] }
         $1 == d { print $1 "|" ($2+1); found=1; next }
         { print }
         END { if (!found) print d "|1" }
     ' "$FUZZEL_CACHE" > "$tmp" && mv "$tmp" "$FUZZEL_CACHE"
-    # Strip Exec field codes (%f %F %u %U %d %D %n %N %i %c %k %v %m) per Desktop Entry spec.
-    exec_clean=$(printf '%s' "$exec_line" | sed -E 's/%[fFuUdDnNickvm]//g; s/  +/ /g')
-    setsid sh -c "$exec_clean" </dev/null >/dev/null 2>&1 &
+    # Launch without passing .desktop Exec= through `sh -c` (Desktop Entry spec
+    # Exec= is an argv list, not a shell script, so `sh -c` would execute shell
+    # metacharacters in desktop entries).
+    if command -v gtk-launch >/dev/null 2>&1; then
+        setsid gtk-launch -- "$sel_did" </dev/null >/dev/null 2>&1 &
+    elif command -v python3 >/dev/null 2>&1; then
+        setsid python3 -c '
+import os, re, shlex, sys
+argv = []
+for tok in shlex.split(sys.argv[1]):
+    tok = re.sub(r"%(?!%)[fFuUdDnNickvm]", "", tok).replace("%%", "%")
+    if tok:
+        argv.append(tok)
+if argv:
+    os.execvp(argv[0], argv)
+' "$exec_line" </dev/null >/dev/null 2>&1 &
+    fi
 fi

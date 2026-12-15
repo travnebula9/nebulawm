@@ -399,11 +399,15 @@ where
     ) {
         match request {
             ext_workspace_group_handle_v1::Request::CreateWorkspace { workspace } => {
+                const MAX_PENDING_OPS: usize = 256;
+                const MAX_WORKSPACE_NAME_LEN: usize = 256;
                 let ws_state = state.ext_workspace_state();
                 if let Some(inst) = ws_state
                     .instances
                     .iter_mut()
                     .find(|i| i.group.as_ref() == Some(resource))
+                    && inst.pending.len() < MAX_PENDING_OPS
+                    && workspace.len() <= MAX_WORKSPACE_NAME_LEN
                 {
                     inst.pending.push(PendingOp::Create(workspace));
                 }
@@ -460,12 +464,17 @@ where
             return;
         };
         let inst = &mut ws_state.instances[idx];
+        const MAX_PENDING_OPS: usize = 256;
         match request {
             ext_workspace_handle_v1::Request::Activate => {
-                inst.pending.push(PendingOp::Activate(name));
+                if inst.pending.len() < MAX_PENDING_OPS {
+                    inst.pending.push(PendingOp::Activate(name));
+                }
             }
             ext_workspace_handle_v1::Request::Remove => {
-                inst.pending.push(PendingOp::Remove(name));
+                if inst.pending.len() < MAX_PENDING_OPS {
+                    inst.pending.push(PendingOp::Remove(name));
+                }
             }
             // deactivate/assign are unsupported (capabilities omit them); accept
             // them as no-ops per protocol politeness.

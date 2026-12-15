@@ -180,10 +180,17 @@ impl BgChunkCache {
             )
             .map_err(|e| format!("fallback texture upload: {e}"))?;
 
+        let (Ok(img_w), Ok(img_h)) = (i32::try_from(image_dims.0), i32::try_from(image_dims.1))
+        else {
+            return Err(format!(
+                "TIFF image dimensions {}×{} exceed i32::MAX",
+                image_dims.0, image_dims.1
+            ));
+        };
         drop(source);
         let pool = WorkerPool::spawn(path, loop_signal)?;
 
-        let image_position = Point::from((-(image_dims.0 as i32) / 2, -(image_dims.1 as i32) / 2));
+        let image_position = Point::from((-(img_w / 2), -(img_h / 2)));
         Ok(Self {
             image_dims,
             image_position,
@@ -556,7 +563,7 @@ fn derive_chunk_layout(source: &TiffSource) -> Result<(Vec<i32>, Vec<u32>), Stri
         raw.push(s);
     }
     for i in 1..raw.len() {
-        if raw[i] != 2 * raw[i - 1] {
+        if raw[i - 1].checked_mul(2) != Some(raw[i]) {
             tracing::warn!(
                 "chunked tile-bg: LOD {i} raw canvas chunk size {} != 2× LOD {} ({}); \
                  truncating pyramid to {} usable LOD(s)",
@@ -822,6 +829,7 @@ pub fn chunk_render_elements(
         Uniform::new("u_camera", (camera.x as f32, camera.y as f32)),
         Uniform::new("u_tile_size", (image_dims.0 as f32, image_dims.1 as f32)),
         Uniform::new("u_output_size", (canvas_w as f32, canvas_h as f32)),
+        Uniform::new("u_bg_color", (0.0f32, 0.0f32, 0.0f32)),
     ];
     let fallback_tex_w = cache.fallback_texture.width() as i32;
     let fallback_tex_h = cache.fallback_texture.height() as i32;

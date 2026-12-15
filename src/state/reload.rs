@@ -179,11 +179,18 @@ impl DriftWm {
         }
 
         // child_env auto-rebuilds via `Config::from_raw`; process env
-        // untouched. Forward the displays set at startup: WAYLAND_DISPLAY by
-        // main, DISPLAY by xwayland::setup.
-        for key in ["WAYLAND_DISPLAY", "DISPLAY"] {
-            if let Some(display) = self.config.child_env.get(key).cloned() {
-                new_config.child_env.insert(key.into(), display);
+        // untouched. Forward the session vars set at startup: WAYLAND_DISPLAY
+        // and XDG_SESSION_* by main, DISPLAY by xwayland::setup.
+        for key in [
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_SESSION_TYPE",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_CLASS",
+            "XDG_SESSION_DESKTOP",
+        ] {
+            if let Some(val) = self.config.child_env.get(key).cloned() {
+                new_config.child_env.insert(key.into(), val);
             }
         }
 
@@ -314,14 +321,21 @@ impl DriftWm {
                             refresh_mhz: cur_hz_milli,
                         })
                     }
-                    ConfigOutputMode::SizeRefresh(w, h, hz)
-                        if (cur_w, cur_h) != (*w, *h) || cur_hz_milli != *hz as i32 * 1000 =>
-                    {
-                        Some(crate::state::ModeIntent::Custom {
-                            w: *w,
-                            h: *h,
-                            refresh_mhz: *hz as i32 * 1000,
-                        })
+                    ConfigOutputMode::SizeRefresh(w, h, hz) => {
+                        let refresh_mhz = (*hz)
+                            .checked_mul(1000)
+                            .and_then(|v| i32::try_from(v).ok())
+                            .unwrap_or(500_000)
+                            .clamp(1000, 500_000);
+                        if (cur_w, cur_h) != (*w, *h) || cur_hz_milli != refresh_mhz {
+                            Some(crate::state::ModeIntent::Custom {
+                                w: *w,
+                                h: *h,
+                                refresh_mhz,
+                            })
+                        } else {
+                            None
+                        }
                     }
                     // The state layer has no EDID/connector knowledge, so it
                     // can't resolve "preferred"/"max" or tell whether the

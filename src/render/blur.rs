@@ -159,7 +159,12 @@ impl ViewStamp {
 /// strip that no pass ever writes — `create_buffer` hands it over undefined —
 /// exactly where the taps land.
 fn pad_extent(win_size: Size<i32, Physical>, pad: i32) -> Size<i32, Physical> {
-    (win_size.w + 2 * pad, win_size.h + 2 * pad).into()
+    let double_pad = pad.saturating_mul(2);
+    (
+        win_size.w.saturating_add(double_pad),
+        win_size.h.saturating_add(double_pad),
+    )
+        .into()
 }
 
 /// The screen rect a window's frost is captured from: its own rect grown by the
@@ -169,7 +174,11 @@ fn pad_extent(win_size: Size<i32, Physical>, pad: i32) -> Size<i32, Physical> {
 /// rect.
 fn padded_rect(win_rect: Rectangle<i32, Physical>, pad: i32) -> Rectangle<i32, Physical> {
     Rectangle::new(
-        (win_rect.loc.x - pad, win_rect.loc.y - pad).into(),
+        (
+            win_rect.loc.x.saturating_sub(pad),
+            win_rect.loc.y.saturating_sub(pad),
+        )
+            .into(),
         pad_extent(win_rect.size, pad),
     )
 }
@@ -572,7 +581,8 @@ fn behind_own_chrome(
 /// strength: reach and pad are both physical pixels, so a pad sized from the
 /// unscaled strength is short by the scale factor on every HiDPI output.
 fn blur_pad(offset: f32, passes: usize) -> i32 {
-    ((offset * (1u32 << (passes + 1)) as f32).ceil() as i32).clamp(16, 256)
+    let shift = (passes.min(16) + 1) as u32;
+    ((offset * (1u32 << shift) as f32).ceil() as i32).clamp(16, 256)
 }
 
 /// Step the per-window blur allocations are rounded up to, in physical pixels.
@@ -592,14 +602,17 @@ const CACHE_STEP: i32 = 64;
 /// frames, which is the cost this quantization exists to remove.
 fn quantized_extent(live: i32, current: i32) -> i32 {
     let step = CACHE_STEP;
-    let wanted = (live.max(1) as u32).div_ceil(step as u32) as i32 * step;
+    let steps = (live.max(1) as u32).div_ceil(step as u32);
+    let wanted = i32::try_from(steps)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(step);
     if wanted > current {
         return wanted;
     }
     // `current - step` is what the next step down covers, so a live extent that
     // has fallen half a step clear of it can give the current one up without
     // landing right back on the growth threshold.
-    if live <= current - step - step / 2 {
+    if live <= current.saturating_sub(step + step / 2) {
         return wanted;
     }
     current
@@ -925,9 +938,9 @@ fn blur_pass(
     use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer};
 
     let (src_shift, dst_shift) = if downscale {
-        (i, i + 1)
+        (i.min(30), (i + 1).min(30))
     } else {
-        (passes - i, passes - i - 1)
+        ((passes - i).min(30), (passes - i - 1).min(30))
     };
 
     let src_w = (alloc.w >> src_shift).max(1);
@@ -1063,7 +1076,7 @@ pub(crate) fn process_blur_requests(
 
     let down_shader = state.render.blur_down_shader.clone().unwrap();
     let up_shader = state.render.blur_up_shader.clone().unwrap();
-    let blur_passes = state.config.effects.blur_radius as usize;
+    let blur_passes = (state.config.effects.blur_radius as usize).min(16);
     // Shared by the taps and the pad, so the two cannot disagree on the scale.
     let blur_offset = state.config.effects.blur_strength as f32 * output_scale as f32;
     let context_id = renderer.context_id();
@@ -1283,15 +1296,30 @@ pub(crate) fn process_blur_requests(
         state.render.shared_blur.insert(output_name.clone(), shared);
     }
 
+    // Cap per-window blur texture allocations so a client with an oversized
+    // surface geometry (e.g. via wp_viewport) cannot exhaust GPU VRAM.
+    let max_blur_dim = output_size.w.max(output_size.h).clamp(4096, 8192);
+    let max_blur_pixels = (i64::from(output_size.w)
+        .saturating_mul(i64::from(output_size.h))
+        .saturating_mul(2))
+    .max(4096 * 4096);
     let mut needs_recompute: Vec<bool> = Vec::with_capacity(blur_requests.len());
     let mut mask_forced: Vec<bool> = Vec::with_capacity(blur_requests.len());
     for (i, req) in blur_requests.iter().enumerate() {
         let win_size = req.screen_rect.size;
-        if win_size.w <= 0 || win_size.h <= 0 {
+        let win_pixels = i64::from(win_size.w).saturating_mul(i64::from(win_size.h));
+        if win_size.w <= 0
+            || win_size.h <= 0
+            || win_size.w > max_blur_dim
+            || win_size.h > max_blur_dim
+            || win_pixels > max_blur_pixels
+        {
             tracing::debug!(
                 surface = %req.surface_id,
                 output = %output_name,
-                "no frost: the window has no on-screen extent"
+                w = win_size.w,
+                h = win_size.h,
+                "no frost: the window extent is empty or exceeds the blur size limit"
             );
             needs_recompute.push(false);
             mask_forced.push(false);
